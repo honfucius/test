@@ -1,0 +1,2591 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <!-- iPhone 加入主畫面後的真全螢幕設定 -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#000000" />
+  <title></title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      touch-action: manipulation;
+    }
+
+    /* iPhone Safari 沉浸模式：撐開 1px 以收合網址列 */
+    html.ios-immersive,
+    html.ios-immersive body {
+      height: calc(100lvh + 1px);
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      cursor: default;
+    }
+
+    #fileInput {
+      position: fixed;
+      top: -9999px;
+      left: -9999px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #toast {
+      position: fixed;
+      left: 50%;
+      bottom: max(28px, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      max-width: 88vw;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(28, 28, 30, 0.9);
+      color: rgba(255, 255, 255, 0.78);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      text-align: center;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      z-index: 9999;
+    }
+
+    #toast.show {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <input
+    id="fileInput"
+    type="file"
+    accept=".html,.htm,.zip,text/html,application/zip,application/x-zip-compressed"
+  />
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      const stage = document.getElementById('stage');
+      const fileInput = document.getElementById('fileInput');
+      const toastEl = document.getElementById('toast');
+
+      const LONG_PRESS_MS = 550;
+      const MOVE_THRESHOLD = 15;
+      const ERR_STORAGE_KEY = '__LAUNCHER_FS_ERROR_LOG__';
+      const ERR_WNAME_PREFIX = '__LAUNCHER_FS_ERR_V1__:';
+
+      let pressTimer = null;
+      let startX = 0;
+      let startY = 0;
+      let pressStartTime = 0;
+      let longPressTriggered = false;
+      let suppressNextClick = false;
+      let fullscreenHandledThisPress = false;
+      let toastTimer = null;
+      let isIosImmersive = false;
+
+      let wantedFullscreen = false;
+      let isPickingFile = false;
+      let pickingResetTimer = null;
+
+      let pendingCopyText = null;
+      let pendingCopyCount = 0;
+
+      const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches ||
+        window.navigator.standalone === true;
+
+      function showToast(msg, duration = 2600) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastEl.classList.remove('show');
+        }, duration);
+      }
+
+      // ==========================================
+      // 0. 跨重整錯誤紀錄讀寫與剪貼簿複製
+      // ==========================================
+      function readStoredErrors() {
+        let raw = null;
+        try { raw = sessionStorage.getItem(ERR_STORAGE_KEY); } catch (_) {}
+        if (!raw && typeof window.name === 'string' && window.name.startsWith(ERR_WNAME_PREFIX)) {
+          raw = window.name.slice(ERR_WNAME_PREFIX.length);
+        }
+        if (!raw) return [];
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+          return [];
+        }
+      }
+
+      function writeStoredErrors(entries) {
+        const serialized = JSON.stringify(entries);
+        let saved = false;
+        try {
+          sessionStorage.setItem(ERR_STORAGE_KEY, serialized);
+          saved = true;
+        } catch (_) {}
+        if (!saved) {
+          try { window.name = ERR_WNAME_PREFIX + serialized; } catch (_) {}
+        }
+      }
+
+      function clearStoredErrors() {
+        try { sessionStorage.removeItem(ERR_STORAGE_KEY); } catch (_) {}
+        try {
+          if (typeof window.name === 'string' && window.name.startsWith(ERR_WNAME_PREFIX)) {
+            window.name = '';
+          }
+        } catch (_) {}
+      }
+
+      function recordLauncherError(type, message, detail) {
+        if (!wantedFullscreen) return;
+        const list = readStoredErrors();
+        const now = new Date();
+        const time = [
+          String(now.getHours()).padStart(2, '0'),
+          String(now.getMinutes()).padStart(2, '0'),
+          String(now.getSeconds()).padStart(2, '0')
+        ].join(':');
+        list.push({
+          time,
+          type,
+          message: String(message || ''),
+          detail: detail ? String(detail) : '',
+          count: 1
+        });
+        writeStoredErrors(list.slice(-200));
+      }
+
+      function formatErrorReport(entries) {
+        return entries.map((item, idx) => {
+          const repeat = item.count > 1 ? ` (重複 ${item.count} 次)` : '';
+          let line = `[${idx + 1}] ${item.time || ''} [${item.type || 'Error'}] ${item.message || ''}${repeat}`;
+          if (item.detail) line += `\n${item.detail}`;
+          return line;
+        }).join('\n\n');
+      }
+
+      function copyTextSync(text) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.cssText = [
+            'position:fixed',
+            'top:0',
+            'left:0',
+            'width:2em',
+            'height:2em',
+            'padding:0',
+            'border:none',
+            'outline:none',
+            'opacity:0',
+            'font-size:16px',
+            '-webkit-user-select:text !important',
+            'user-select:text !important'
+          ].join(';');
+          (document.body || document.documentElement).appendChild(ta);
+          ta.focus({ preventScroll: true });
+          ta.select();
+          ta.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
+          ta.remove();
+          return !!ok;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function copyTextInGesture(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch (_) {
+            return copyTextSync(text);
+          }
+        }
+        return copyTextSync(text);
+      }
+
+      async function handleReloadErrorCopy() {
+        const entries = readStoredErrors();
+        if (!entries.length) return;
+
+        clearStoredErrors();
+        const report = formatErrorReport(entries);
+        const totalCount = entries.reduce((sum, e) => sum + (e.count || 1), 0);
+
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(report);
+            copied = true;
+          } catch (_) {}
+        }
+
+        if (copied) {
+          showToast(`已自動複製全部錯誤訊息（共 ${totalCount} 筆）`, 3200);
+        } else {
+          pendingCopyText = report;
+          pendingCopyCount = totalCount;
+          showToast(`偵測到 ${totalCount} 筆錯誤，點擊任意處即可全部複製`, 4500);
+        }
+      }
+
+      handleReloadErrorCopy();
+
+      // ==========================================
+      // 1. 全螢幕切換與狀態追蹤（含 iPhone 支援）
+      // ==========================================
+      function isNativeFullscreen() {
+        return !!(
+          document.fullscreenElement ||
+          document.webkitFullscreenElement ||
+          document.mozFullScreenElement ||
+          document.msFullscreenElement
+        );
+      }
+
+      async function requestNativeFullscreen(docEl) {
+        const reqFs =
+          docEl.requestFullscreen ||
+          docEl.webkitRequestFullscreen ||
+          docEl.mozRequestFullScreen ||
+          docEl.msRequestFullscreen;
+
+        if (!reqFs) return false;
+        try {
+          if (reqFs === docEl.requestFullscreen) {
+            await reqFs.call(docEl, { navigationUI: 'hide' });
+          } else {
+            await reqFs.call(docEl);
+          }
+          return true;
+        } catch (_) {
+          try {
+            await reqFs.call(docEl);
+            return true;
+          } catch (__) {
+            return false;
+          }
+        }
+      }
+
+      async function toggleFullscreen() {
+        const docEl = document.documentElement;
+        const hasReqFs = !!(
+          docEl.requestFullscreen ||
+          docEl.webkitRequestFullscreen ||
+          docEl.mozRequestFullScreen ||
+          docEl.msRequestFullscreen
+        );
+        const exitFs =
+          document.exitFullscreen ||
+          document.webkitExitFullscreen ||
+          document.mozCancelFullScreen ||
+          document.msExitFullscreen;
+
+        if (hasReqFs) {
+          try {
+            if (isNativeFullscreen()) {
+              await exitFs.call(document);
+              wantedFullscreen = false;
+              if (navigator.vibrate) navigator.vibrate(25);
+              return true;
+            } else {
+              const ok = await requestNativeFullscreen(docEl);
+              if (ok) {
+                wantedFullscreen = true;
+                if (navigator.vibrate) navigator.vibrate(25);
+                return true;
+              }
+            }
+          } catch (_) {
+            if (!isIOS) return false;
+          }
+        }
+
+        if (isIOS) {
+          if (isStandalone) {
+            wantedFullscreen = true;
+            showToast('目前已在 iPhone 主畫面全螢幕模式');
+            return true;
+          }
+          isIosImmersive = !isIosImmersive;
+          wantedFullscreen = isIosImmersive;
+          document.documentElement.classList.toggle('ios-immersive', isIosImmersive);
+          if (isIosImmersive) {
+            setTimeout(() => window.scrollTo(0, 1), 60);
+            showToast('已啟用 iPhone 沉浸模式（若要完全隱藏網址列，請點分享 → 加入主畫面）', 3400);
+          } else {
+            window.scrollTo(0, 0);
+            showToast('已退出沉浸模式', 1600);
+          }
+          return true;
+        }
+
+        return false;
+      }
+
+      function handleFullscreenChange() {
+        if (!isPickingFile && !isNativeFullscreen()) {
+          wantedFullscreen = false;
+        }
+      }
+
+      function handleWindowFocus() {
+        if (!isPickingFile) return;
+        clearTimeout(pickingResetTimer);
+        pickingResetTimer = setTimeout(() => {
+          isPickingFile = false;
+        }, 1200);
+      }
+
+      // ==========================================
+      // 2. 長按 vs 點擊手勢辨識
+      // ==========================================
+      function clearPressTimer() {
+        if (pressTimer) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      }
+
+      function onPressStart(x, y) {
+        clearPressTimer();
+        startX = x;
+        startY = y;
+        pressStartTime = Date.now();
+        longPressTriggered = false;
+        fullscreenHandledThisPress = false;
+
+        pressTimer = setTimeout(async () => {
+          longPressTriggered = true;
+          suppressNextClick = true;
+          fullscreenHandledThisPress = await toggleFullscreen();
+        }, LONG_PRESS_MS);
+      }
+
+      function onPressMove(x, y) {
+        if (!pressTimer) return;
+        if (Math.hypot(x - startX, y - startY) > MOVE_THRESHOLD) {
+          clearPressTimer();
+        }
+      }
+
+      function onPressEnd() {
+        clearPressTimer();
+        const elapsed = Date.now() - pressStartTime;
+        if (longPressTriggered || elapsed >= LONG_PRESS_MS) {
+          suppressNextClick = true;
+          if (!fullscreenHandledThisPress) {
+            fullscreenHandledThisPress = true;
+            toggleFullscreen();
+          }
+          setTimeout(() => {
+            suppressNextClick = false;
+          }, 450);
+        }
+      }
+
+      function handleTouchStart(e) {
+        if (e.touches.length !== 1) {
+          clearPressTimer();
+          return;
+        }
+        const t = e.touches[0];
+        onPressStart(t.clientX, t.clientY);
+      }
+
+      function handleTouchMove(e) {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        onPressMove(t.clientX, t.clientY);
+      }
+
+      function handleTouchEnd() { onPressEnd(); }
+      function handleMouseDown(e) { if (e.button === 0) onPressStart(e.clientX, e.clientY); }
+      function handleMouseMove(e) { onPressMove(e.clientX, e.clientY); }
+      function handleMouseUp() { onPressEnd(); }
+      function handleContextMenu(e) { e.preventDefault(); }
+
+      async function handleStageClick() {
+        if (suppressNextClick || longPressTriggered) {
+          suppressNextClick = false;
+          longPressTriggered = false;
+          return;
+        }
+
+        if (pendingCopyText) {
+          const textToCopy = pendingCopyText;
+          const count = pendingCopyCount;
+          pendingCopyText = null;
+          pendingCopyCount = 0;
+          const ok = await copyTextInGesture(textToCopy);
+          if (ok) {
+            showToast(`已複製全部 ${count} 筆錯誤訊息（再點一次可選擇檔案）`, 2800);
+          } else {
+            showToast('剪貼簿複製失敗，請確認瀏覽器權限', 3000);
+          }
+          return;
+        }
+
+        isPickingFile = true;
+        clearTimeout(pickingResetTimer);
+        fileInput.value = '';
+        fileInput.click();
+      }
+
+      function detachLauncherListeners() {
+        clearPressTimer();
+        clearTimeout(toastTimer);
+        clearTimeout(pickingResetTimer);
+        stage.removeEventListener('touchstart', handleTouchStart);
+        stage.removeEventListener('touchmove', handleTouchMove);
+        stage.removeEventListener('touchend', handleTouchEnd);
+        stage.removeEventListener('touchcancel', handleTouchEnd);
+        stage.removeEventListener('mousedown', handleMouseDown);
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', handleMouseUp);
+        stage.removeEventListener('contextmenu', handleContextMenu);
+        stage.removeEventListener('click', handleStageClick);
+        fileInput.removeEventListener('change', handleFileChange);
+        document.removeEventListener('fullscreenchange', handleFullscreenChange);
+        document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+        window.removeEventListener('focus', handleWindowFocus);
+      }
+
+      stage.addEventListener('touchstart', handleTouchStart, { passive: true });
+      stage.addEventListener('touchmove', handleTouchMove, { passive: true });
+      stage.addEventListener('touchend', handleTouchEnd);
+      stage.addEventListener('touchcancel', handleTouchEnd);
+      stage.addEventListener('mousedown', handleMouseDown);
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+      stage.addEventListener('contextmenu', handleContextMenu);
+      stage.addEventListener('click', handleStageClick);
+      fileInput.addEventListener('change', handleFileChange);
+      document.addEventListener('fullscreenchange', handleFullscreenChange);
+      document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+      window.addEventListener('focus', handleWindowFocus);
+
+      // ==========================================
+      // 3. 原生零依賴 ZIP 解壓器（支援 Store / Deflate）
+      // ==========================================
+      const MIME_MAP = {
+        html: 'text/html; charset=utf-8',
+        htm: 'text/html; charset=utf-8',
+        css: 'text/css; charset=utf-8',
+        js: 'application/javascript; charset=utf-8',
+        mjs: 'application/javascript; charset=utf-8',
+        cjs: 'application/javascript; charset=utf-8',
+        json: 'application/json; charset=utf-8',
+        map: 'application/json; charset=utf-8',
+        svg: 'image/svg+xml',
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        avif: 'image/avif',
+        ico: 'image/x-icon',
+        bmp: 'image/bmp',
+        woff: 'font/woff',
+        woff2: 'font/woff2',
+        ttf: 'font/ttf',
+        otf: 'font/otf',
+        eot: 'application/vnd.ms-fontobject',
+        mp3: 'audio/mpeg',
+        wav: 'audio/wav',
+        ogg: 'audio/ogg',
+        m4a: 'audio/mp4',
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        wasm: 'application/wasm',
+        xml: 'application/xml',
+        txt: 'text/plain; charset=utf-8',
+        md: 'text/plain; charset=utf-8',
+        csv: 'text/csv; charset=utf-8',
+        pdf: 'application/pdf'
+      };
+
+      function getMimeType(path) {
+        const ext = path.split('.').pop().toLowerCase();
+        return MIME_MAP[ext] || 'application/octet-stream';
+      }
+
+      async function inflateRaw(compressedBytes) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('瀏覽器版本過舊，不支援原生 ZIP 解壓（需 iOS 16.4+ 或現代瀏覽器）');
+        }
+        const stream = new Blob([compressedBytes])
+          .stream()
+          .pipeThrough(new DecompressionStream('deflate-raw'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+
+      async function unzipFile(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        const view = new DataView(arrayBuffer);
+
+        const minOffset = Math.max(0, bytes.length - 65557);
+        let eocdOffset = -1;
+        for (let i = bytes.length - 22; i >= minOffset; i--) {
+          if (view.getUint32(i, true) === 0x06054b50) {
+            eocdOffset = i;
+            break;
+          }
+        }
+        if (eocdOffset === -1) {
+          throw new Error('找不到有效的 ZIP 目錄結構');
+        }
+
+        const totalEntries = view.getUint16(eocdOffset + 10, true);
+        const cdOffset = view.getUint32(eocdOffset + 16, true);
+        const utf8Decoder = new TextDecoder('utf-8');
+
+        const rawFiles = new Map();
+        let offset = cdOffset;
+
+        for (let i = 0; i < totalEntries; i++) {
+          if (view.getUint32(offset, true) !== 0x02014b50) {
+            throw new Error('ZIP Central Directory 格式損毀');
+          }
+
+          const method = view.getUint16(offset + 10, true);
+          const compressedSize = view.getUint32(offset + 20, true);
+          const nameLen = view.getUint16(offset + 28, true);
+          const extraLen = view.getUint16(offset + 30, true);
+          const commentLen = view.getUint16(offset + 32, true);
+          const localHeaderOffset = view.getUint32(offset + 42, true);
+
+          const nameBytes = bytes.subarray(offset + 46, offset + 46 + nameLen);
+          const rawName = utf8Decoder.decode(nameBytes).replace(/\\/g, '/').replace(/^\/+/, '');
+
+          offset += 46 + nameLen + extraLen + commentLen;
+
+          if (
+            !rawName ||
+            rawName.endsWith('/') ||
+            rawName.startsWith('__MACOSX/') ||
+            rawName.includes('/__MACOSX/') ||
+            rawName.split('/').pop().startsWith('._') ||
+            rawName.endsWith('/.DS_Store') ||
+            rawName === '.DS_Store'
+          ) {
+            continue;
+          }
+
+          if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+            continue;
+          }
+
+          const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+          const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+          const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+          const compressedData = bytes.subarray(dataStart, dataStart + compressedSize);
+
+          let content;
+          if (method === 0) {
+            content = compressedData.slice();
+          } else if (method === 8) {
+            content = await inflateRaw(compressedData);
+          } else {
+            throw new Error(`不支援的 ZIP 壓縮演算法 (${method})，請使用標準 ZIP 格式`);
+          }
+
+          rawFiles.set(rawName, content);
+        }
+
+        const allPaths = Array.from(rawFiles.keys());
+        if (allPaths.length > 0 && allPaths.every(p => p.includes('/'))) {
+          const firstSeg = allPaths[0].split('/')[0] + '/';
+          if (allPaths.every(p => p.startsWith(firstSeg))) {
+            const stripped = new Map();
+            for (const [k, v] of rawFiles.entries()) {
+              stripped.set(k.slice(firstSeg.length), v);
+            }
+            return stripped;
+          }
+        }
+
+        return rawFiles;
+      }
+
+      // ==========================================
+      // 4. 靜態路徑解析與重寫
+      // ==========================================
+      function normalizePath(baseFile, targetUrl) {
+        if (!targetUrl) return null;
+        const trimmed = targetUrl.trim().replace(/\\/g, '/');
+        if (
+          !trimmed ||
+          trimmed.startsWith('#') ||
+          trimmed.startsWith('data:') ||
+          trimmed.startsWith('blob:') ||
+          trimmed.startsWith('javascript:') ||
+          trimmed.startsWith('mailto:') ||
+          trimmed.startsWith('tel:') ||
+          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ||
+          trimmed.startsWith('//')
+        ) {
+          return null;
+        }
+
+        let clean = trimmed;
+        let hash = '';
+        const hashIdx = clean.indexOf('#');
+        if (hashIdx !== -1) {
+          hash = clean.slice(hashIdx);
+          clean = clean.slice(0, hashIdx);
+        }
+        const queryIdx = clean.indexOf('?');
+        if (queryIdx !== -1) {
+          clean = clean.slice(0, queryIdx);
+        }
+
+        try { clean = decodeURIComponent(clean); } catch (_) {}
+
+        let segments;
+        if (clean.startsWith('/')) {
+          segments = clean.slice(1).split('/');
+        } else {
+          const baseParts = baseFile.split('/');
+          baseParts.pop();
+          segments = baseParts.concat(clean.split('/'));
+        }
+
+        const resolved = [];
+        for (const seg of segments) {
+          if (!seg || seg === '.') continue;
+          if (seg === '..') resolved.pop();
+          else resolved.push(seg);
+        }
+
+        return { path: resolved.join('/'), hash };
+      }
+
+      function lookupAssetUrl(baseFile, rawUrl, urlMap) {
+        const res = normalizePath(baseFile, rawUrl);
+        if (!res) return null;
+        if (urlMap.has(res.path)) {
+          return urlMap.get(res.path) + res.hash;
+        }
+        return null;
+      }
+
+      function rewriteCssText(cssText, cssPath, urlMap) {
+        let out = cssText.replace(
+          /@import\s+(['"])([^'"]+)\1/g,
+          (match, quote, url) => {
+            const mapped = lookupAssetUrl(cssPath, url, urlMap);
+            return mapped ? `@import ${quote}${mapped}${quote}` : match;
+          }
+        );
+
+        out = out.replace(
+          /url\(\s*(['"]?)([^'")]+)\1\s*\)/g,
+          (match, quote, url) => {
+            const mapped = lookupAssetUrl(cssPath, url, urlMap);
+            return mapped ? `url("${mapped}")` : match;
+          }
+        );
+
+        return out;
+      }
+
+      function rewriteJsText(jsText, jsPath, urlMap) {
+        let out = jsText.replace(
+          /(\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?)(['"])([^'"]+)\2/g,
+          (match, prefix, quote, url) => {
+            const mapped = lookupAssetUrl(jsPath, url, urlMap);
+            return mapped ? `${prefix}${quote}${mapped}${quote}` : match;
+          }
+        );
+
+        out = out.replace(
+          /(\bimport\s*\(\s*)(['"])([^'"]+)\2(\s*\))/g,
+          (match, prefix, quote, url, suffix) => {
+            const mapped = lookupAssetUrl(jsPath, url, urlMap);
+            return mapped ? `${prefix}${quote}${mapped}${quote}${suffix}` : match;
+          }
+        );
+
+        return out;
+      }
+
+      // ==========================================
+      // 5. 執行期動態路徑攔截核心（注入目標網頁內）
+      // ==========================================
+      function vfsBootstrap(VFS) {
+        var hasOwn = Object.prototype.hasOwnProperty;
+        var BASE_HREF = '';
+        var ORIGIN_SLASH = '';
+        try {
+          var refHref = location.href;
+          if (refHref === 'about:blank' && window.parent && window.parent.location) {
+            refHref = window.parent.location.href;
+          }
+          BASE_HREF = new URL('./', refHref).href;
+          var orig = (new URL(refHref)).origin;
+          if (orig && orig !== 'null') ORIGIN_SLASH = orig + '/';
+        } catch (_) {}
+
+        function resolveVfs(base, input) {
+          if (input instanceof URL) input = input.href;
+          if (typeof input !== 'string') return null;
+          var u = input.trim().replace(/\\/g, '/');
+          if (
+            !u ||
+            u.startsWith('#') ||
+            u.startsWith('data:') ||
+            u.startsWith('blob:') ||
+            u.startsWith('javascript:') ||
+            u.startsWith('mailto:') ||
+            u.startsWith('tel:')
+          ) {
+            return null;
+          }
+
+          if (BASE_HREF && u.startsWith(BASE_HREF)) {
+            u = u.slice(BASE_HREF.length);
+          } else if (ORIGIN_SLASH && u.startsWith(ORIGIN_SLASH)) {
+            u = '/' + u.slice(ORIGIN_SLASH.length);
+          } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u) || u.startsWith('//')) {
+            return null;
+          }
+
+          var hashIdx = u.indexOf('#');
+          var hash = hashIdx !== -1 ? u.slice(hashIdx) : '';
+          if (hashIdx !== -1) u = u.slice(0, hashIdx);
+          var qIdx = u.indexOf('?');
+          if (qIdx !== -1) u = u.slice(0, qIdx);
+          try { u = decodeURIComponent(u); } catch (_) {}
+
+          var segs = u.startsWith('/')
+            ? u.slice(1).split('/')
+            : base.split('/').slice(0, -1).concat(u.split('/'));
+
+          var out = [];
+          for (var i = 0; i < segs.length; i++) {
+            if (!segs[i] || segs[i] === '.') continue;
+            if (segs[i] === '..') out.pop();
+            else out.push(segs[i]);
+          }
+          return { path: out.join('/'), hash: hash };
+        }
+
+        function mapAsset(rawUrl) {
+          if (rawUrl instanceof URL) rawUrl = rawUrl.href;
+          if (typeof rawUrl !== 'string') return rawUrl;
+          var r = resolveVfs(VFS.current, rawUrl);
+          if (r && hasOwn.call(VFS.assets, r.path)) {
+            return VFS.assets[r.path] + r.hash;
+          }
+          return rawUrl;
+        }
+
+        function mapSrcset(srcset) {
+          if (typeof srcset !== 'string') return srcset;
+          return srcset.split(',').map(function(part) {
+            var tokens = part.trim().split(/\s+/);
+            if (!tokens[0]) return part;
+            tokens[0] = mapAsset(tokens[0]);
+            return tokens.join(' ');
+          }).join(', ');
+        }
+
+        function mapCssUrls(cssStr) {
+          if (typeof cssStr !== 'string' || cssStr.indexOf('url(') === -1) return cssStr;
+          return cssStr.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, function(match, q, url) {
+            var mapped = mapAsset(url);
+            return mapped !== url ? 'url("' + mapped + '")' : match;
+          });
+        }
+
+        function patchProp(proto, prop, mapper) {
+          if (!proto) return;
+          var desc = Object.getOwnPropertyDescriptor(proto, prop);
+          if (!desc || !desc.set || !desc.configurable) return;
+          Object.defineProperty(proto, prop, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function(val) {
+              return desc.set.call(this, mapper(val));
+            }
+          });
+        }
+
+        patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLImageElement && HTMLImageElement.prototype, 'srcset', mapSrcset);
+        patchProp(window.HTMLMediaElement && HTMLMediaElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLVideoElement && HTMLVideoElement.prototype, 'poster', mapAsset);
+        patchProp(window.HTMLSourceElement && HTMLSourceElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLSourceElement && HTMLSourceElement.prototype, 'srcset', mapSrcset);
+        patchProp(window.HTMLScriptElement && HTMLScriptElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLLinkElement && HTMLLinkElement.prototype, 'href', mapAsset);
+        patchProp(window.HTMLIFrameElement && HTMLIFrameElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLEmbedElement && HTMLEmbedElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLObjectElement && HTMLObjectElement.prototype, 'data', mapAsset);
+        patchProp(window.HTMLTrackElement && HTMLTrackElement.prototype, 'src', mapAsset);
+        patchProp(window.HTMLInputElement && HTMLInputElement.prototype, 'src', mapAsset);
+
+        if (window.Audio) {
+          var OrigAudio = window.Audio;
+          var PatchedAudio = function Audio(src) {
+            return src !== undefined ? new OrigAudio(mapAsset(src)) : new OrigAudio();
+          };
+          PatchedAudio.prototype = OrigAudio.prototype;
+          try { Object.setPrototypeOf(PatchedAudio, OrigAudio); } catch (_) {}
+          window.Audio = PatchedAudio;
+        }
+
+        if (window.Worker) {
+          var OrigWorker = window.Worker;
+          var PatchedWorker = function Worker(scriptURL, options) {
+            return new OrigWorker(mapAsset(scriptURL), options);
+          };
+          PatchedWorker.prototype = OrigWorker.prototype;
+          try { Object.setPrototypeOf(PatchedWorker, OrigWorker); } catch (_) {}
+          window.Worker = PatchedWorker;
+        }
+
+        var origSetAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function(name, value) {
+          if (typeof name === 'string' && typeof value === 'string') {
+            var lower = name.toLowerCase();
+            if (lower === 'src' || lower === 'poster' || lower === 'data' || lower === 'xlink:href') {
+              value = mapAsset(value);
+            } else if (lower === 'href') {
+              var isHtmlLink = false;
+              if (this.tagName === 'A') {
+                var r = resolveVfs(VFS.current, value);
+                if (r && hasOwn.call(VFS.htmls, r.path)) isHtmlLink = true;
+              }
+              if (!isHtmlLink) value = mapAsset(value);
+            } else if (lower === 'srcset') {
+              value = mapSrcset(value);
+            } else if (lower === 'style') {
+              value = mapCssUrls(value);
+            }
+          }
+          return origSetAttr.call(this, name, value);
+        };
+
+        var origSetAttrNS = Element.prototype.setAttributeNS;
+        if (origSetAttrNS) {
+          Element.prototype.setAttributeNS = function(ns, name, value) {
+            if (typeof name === 'string' && typeof value === 'string') {
+              var lower = name.toLowerCase();
+              if (lower === 'href' || lower === 'xlink:href') {
+                value = mapAsset(value);
+              }
+            }
+            return origSetAttrNS.call(this, ns, name, value);
+          };
+        }
+
+        var cssProtos = [];
+        if (window.CSSStyleDeclaration && CSSStyleDeclaration.prototype) cssProtos.push(CSSStyleDeclaration.prototype);
+        if (window.CSS2Properties && CSS2Properties.prototype) cssProtos.push(CSS2Properties.prototype);
+        var styleProps = [
+          'background', 'backgroundImage', 'listStyleImage', 'cursor',
+          'maskImage', 'webkitMaskImage', 'borderImageSource', 'cssText'
+        ];
+        cssProtos.forEach(function(proto) {
+          if (proto.setProperty) {
+            var origSetProp = proto.setProperty;
+            proto.setProperty = function(prop, val, priority) {
+              if (typeof val === 'string' && val.indexOf('url(') !== -1) {
+                val = mapCssUrls(val);
+              }
+              return origSetProp.call(this, prop, val, priority);
+            };
+          }
+          styleProps.forEach(function(prop) {
+            patchProp(proto, prop, mapCssUrls);
+          });
+        });
+
+        if (window.CSSStyleSheet && CSSStyleSheet.prototype && CSSStyleSheet.prototype.insertRule) {
+          var origInsertRule = CSSStyleSheet.prototype.insertRule;
+          CSSStyleSheet.prototype.insertRule = function(rule, index) {
+            if (typeof rule === 'string' && rule.indexOf('url(') !== -1) {
+              rule = mapCssUrls(rule);
+            }
+            return origInsertRule.call(this, rule, index);
+          };
+        }
+
+        function rewriteSubtree(root) {
+          var attrs = ['src', 'href', 'poster', 'data', 'xlink:href'];
+          var all = root.querySelectorAll('*');
+          for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            for (var j = 0; j < attrs.length; j++) {
+              var a = attrs[j];
+              var v = el.getAttribute(a);
+              if (!v) continue;
+              if (el.tagName === 'A' && a === 'href') {
+                var r = resolveVfs(VFS.current, v);
+                if (r && hasOwn.call(VFS.htmls, r.path)) continue;
+              }
+              var mapped = mapAsset(v);
+              if (mapped !== v) origSetAttr.call(el, a, mapped);
+            }
+            var ss = el.getAttribute('srcset');
+            if (ss) {
+              var mss = mapSrcset(ss);
+              if (mss !== ss) origSetAttr.call(el, 'srcset', mss);
+            }
+            var st = el.getAttribute('style');
+            if (st && st.indexOf('url(') !== -1) {
+              var mst = mapCssUrls(st);
+              if (mst !== st) origSetAttr.call(el, 'style', mst);
+            }
+            if (el.tagName === 'STYLE' && el.textContent && el.textContent.indexOf('url(') !== -1) {
+              el.textContent = mapCssUrls(el.textContent);
+            }
+          }
+        }
+
+        var rawTextTags = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, TITLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+        var innerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+        if (innerHtmlDesc && innerHtmlDesc.set && innerHtmlDesc.configurable) {
+          Object.defineProperty(Element.prototype, 'innerHTML', {
+            configurable: true,
+            enumerable: innerHtmlDesc.enumerable,
+            get: innerHtmlDesc.get,
+            set: function(val) {
+              if (
+                typeof val === 'string' &&
+                val.indexOf('<') !== -1 &&
+                this instanceof HTMLElement &&
+                !rawTextTags[this.tagName]
+              ) {
+                var tpl = document.createElement('template');
+                innerHtmlDesc.set.call(tpl, val);
+                rewriteSubtree(tpl.content);
+                val = innerHtmlDesc.get.call(tpl);
+              }
+              return innerHtmlDesc.set.call(this, val);
+            }
+          });
+        }
+
+        var origInsertAdj = Element.prototype.insertAdjacentHTML;
+        if (origInsertAdj) {
+          Element.prototype.insertAdjacentHTML = function(position, text) {
+            if (
+              typeof text === 'string' &&
+              text.indexOf('<') !== -1 &&
+              this instanceof HTMLElement &&
+              innerHtmlDesc &&
+              innerHtmlDesc.set
+            ) {
+              var tpl = document.createElement('template');
+              innerHtmlDesc.set.call(tpl, text);
+              rewriteSubtree(tpl.content);
+              text = innerHtmlDesc.get.call(tpl);
+            }
+            return origInsertAdj.call(this, position, text);
+          };
+        }
+
+        if (window.fetch) {
+          var origFetch = window.fetch.bind(window);
+          window.fetch = function(input, init) {
+            var urlStr = (typeof input === 'string' || input instanceof URL)
+              ? String(input)
+              : (input && input.url);
+            var mapped = mapAsset(urlStr);
+            if (mapped && mapped !== urlStr) {
+              if (typeof input === 'string' || input instanceof URL) {
+                return origFetch(mapped, init);
+              }
+              return origFetch(new Request(mapped, input), init);
+            }
+            return origFetch(input, init);
+          };
+        }
+
+        var origOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(method, url) {
+          if (typeof url === 'string' || url instanceof URL) {
+            arguments[1] = mapAsset(url);
+          }
+          return origOpen.apply(this, arguments);
+        };
+
+        document.addEventListener('click', function(e) {
+          var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+          if (!a) return;
+          var href = a.getAttribute('href');
+          var r = resolveVfs(VFS.current, href);
+          if (r && hasOwn.call(VFS.htmls, r.path)) {
+            e.preventDefault();
+            var nextVfs = { current: r.path, assets: VFS.assets, htmls: VFS.htmls };
+            var nextPayload = JSON.stringify(nextVfs).replace(/</g, '\\u003c');
+            var bootTag = '<script>(' + vfsBootstrap.toString() + ')(' + nextPayload + ');<' + '/script>';
+            var errTag = '';
+            if (typeof window.__FS_ERR_REBUILD__ === 'function') {
+              errTag = '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>';
+            }
+            var nextHtml = VFS.htmls[r.path];
+            if (/<head[^>]*>/i.test(nextHtml)) {
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + bootTag; });
+            } else {
+              nextHtml = errTag + bootTag + nextHtml;
+            }
+            document.open();
+            document.write(nextHtml);
+            document.close();
+          }
+        }, true);
+      }
+
+      // ==========================================
+      // 6. 全螢幕期間錯誤自動偵測與重整時複製
+      // ==========================================
+      function errorMonitorGuard(CFG) {
+        var STORAGE_KEY = CFG.storageKey;
+        var WNAME_PREFIX = CFG.wnamePrefix;
+        var BLOB_TO_PATH = CFG.blobToPath || {};
+        var MAX_ENTRIES = 200;
+        var topWin = window;
+        try { if (window.top && window.top.document) topWin = window.top; } catch (_) {}
+
+        var blobUrls = Object.keys(BLOB_TO_PATH);
+        var entries = [];
+        var keyToIdx = Object.create(null);
+        var flushTimer = null;
+
+        function replaceBlobUrls(str) {
+          if (typeof str !== 'string' || !str || !blobUrls.length) return str;
+          var out = str;
+          for (var i = 0; i < blobUrls.length; i++) {
+            var b = blobUrls[i];
+            if (out.indexOf(b) !== -1) {
+              out = out.split(b).join(BLOB_TO_PATH[b]);
+            }
+          }
+          return out;
+        }
+
+        function formatArg(arg) {
+          if (arg instanceof Error) {
+            return replaceBlobUrls(arg.stack || (arg.name + ': ' + arg.message));
+          }
+          if (typeof arg === 'string') return replaceBlobUrls(arg);
+          if (typeof arg === 'undefined') return 'undefined';
+          if (arg === null) return 'null';
+          if (typeof arg === 'object') {
+            try { return replaceBlobUrls(JSON.stringify(arg)); } catch (_) { return replaceBlobUrls(String(arg)); }
+          }
+          return String(arg);
+        }
+
+        function loadExisting() {
+          var raw = null;
+          try { raw = topWin.sessionStorage.getItem(STORAGE_KEY); } catch (_) {}
+          if (!raw && typeof topWin.name === 'string' && topWin.name.indexOf(WNAME_PREFIX) === 0) {
+            raw = topWin.name.slice(WNAME_PREFIX.length);
+          }
+          if (!raw) return;
+          try {
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              entries = parsed;
+              for (var i = 0; i < entries.length; i++) {
+                var e = entries[i];
+                keyToIdx[(e.type || '') + '|' + (e.message || '') + '|' + (e.detail || '')] = i;
+              }
+            }
+          } catch (_) {}
+        }
+
+        function flushStorage() {
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          if (!entries.length) return;
+          var serialized = JSON.stringify(entries);
+          var saved = false;
+          try {
+            topWin.sessionStorage.setItem(STORAGE_KEY, serialized);
+            saved = true;
+          } catch (_) {}
+          if (!saved) {
+            try { topWin.name = WNAME_PREFIX + serialized; } catch (_) {}
+          }
+        }
+
+        function scheduleFlush() {
+          if (!flushTimer) flushTimer = setTimeout(flushStorage, 250);
+        }
+
+        function nowTime() {
+          var d = new Date();
+          return (
+            String(d.getHours()).padStart(2, '0') + ':' +
+            String(d.getMinutes()).padStart(2, '0') + ':' +
+            String(d.getSeconds()).padStart(2, '0')
+          );
+        }
+
+        function pushError(type, message, detail) {
+          var msg = replaceBlobUrls(String(message || 'Unknown error')).slice(0, 2000);
+          var det = detail ? replaceBlobUrls(String(detail)).slice(0, 4000) : '';
+          var key = type + '|' + msg + '|' + det;
+
+          if (keyToIdx[key] !== undefined) {
+            entries[keyToIdx[key]].count = (entries[keyToIdx[key]].count || 1) + 1;
+            scheduleFlush();
+            return;
+          }
+
+          if (entries.length >= MAX_ENTRIES) {
+            entries.shift();
+            keyToIdx = Object.create(null);
+            for (var i = 0; i < entries.length; i++) {
+              var it = entries[i];
+              keyToIdx[it.type + '|' + it.message + '|' + it.detail] = i;
+            }
+          }
+
+          keyToIdx[key] = entries.length;
+          entries.push({
+            time: nowTime(),
+            type: type,
+            message: msg,
+            detail: det,
+            count: 1
+          });
+          flushStorage();
+        }
+
+        function formatAll() {
+          return entries.map(function(item, idx) {
+            var repeat = item.count > 1 ? ' (重複 ' + item.count + ' 次)' : '';
+            var line = '[' + (idx + 1) + '] ' + item.time + ' [' + item.type + '] ' + item.message + repeat;
+            if (item.detail) line += '\n' + item.detail;
+            return line;
+          }).join('\n\n');
+        }
+
+        function attemptUnloadCopy() {
+          flushStorage();
+          if (!entries.length) return;
+          var report = formatAll();
+          try {
+            if (topWin.navigator && topWin.navigator.clipboard && topWin.navigator.clipboard.writeText) {
+              topWin.navigator.clipboard.writeText(report).catch(function() {});
+            }
+          } catch (_) {}
+          try {
+            var doc = topWin.document || document;
+            var ta = doc.createElement('textarea');
+            ta.value = report;
+            ta.setAttribute('readonly', '');
+            ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px;-webkit-user-select:text !important;user-select:text !important;';
+            (doc.body || doc.documentElement).appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, report.length);
+            doc.execCommand('copy');
+            ta.remove();
+          } catch (_) {}
+        }
+
+        loadExisting();
+
+        window.__FS_ERR_REBUILD__ = function() {
+          flushStorage();
+          return '(' + errorMonitorGuard.toString() + ')(' + JSON.stringify(CFG).replace(/</g, '\\u003c') + ');';
+        };
+
+        window.addEventListener('error', function(e) {
+          if (e && e.target && e.target !== window && e.target.nodeType === 1) {
+            var tag = e.target.tagName || 'ELEMENT';
+            var src = e.target.getAttribute('src') || e.target.getAttribute('href') || e.target.src || e.target.href || '';
+            pushError('Resource Error', '資源載入失敗: <' + tag + '> ' + src, '');
+            return;
+          }
+          var loc = '';
+          if (e && e.filename) {
+            loc = ' (at ' + replaceBlobUrls(e.filename) + ':' + (e.lineno || 0) + ':' + (e.colno || 0) + ')';
+          }
+          var stack = (e && e.error && e.error.stack) ? e.error.stack : '';
+          pushError('JS Error', (e && e.message ? e.message : 'Script error') + loc, stack);
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(e) {
+          var reason = e ? e.reason : 'Unknown rejection';
+          var msg = reason instanceof Error ? (reason.name + ': ' + reason.message) : formatArg(reason);
+          var stack = reason instanceof Error && reason.stack ? reason.stack : '';
+          pushError('Unhandled Rejection', msg, stack);
+        });
+
+        if (window.console && typeof console.error === 'function') {
+          var origConsoleError = console.error.bind(console);
+          console.error = function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) {
+              parts.push(formatArg(arguments[i]));
+            }
+            pushError('console.error', parts.join(' '), '');
+            return origConsoleError.apply(console, arguments);
+          };
+        }
+
+        window.addEventListener('beforeunload', attemptUnloadCopy);
+        window.addEventListener('pagehide', attemptUnloadCopy);
+        if (topWin !== window) {
+          try {
+            topWin.addEventListener('beforeunload', attemptUnloadCopy);
+            topWin.addEventListener('pagehide', attemptUnloadCopy);
+          } catch (_) {}
+        }
+      }
+
+      // ==========================================
+      // 7. 全螢幕遺失黑幕恢復機制
+      // ==========================================
+      function fsRestoreGuard() {
+        var isStandalone =
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+          window.navigator.standalone === true;
+        if (isStandalone) return;
+
+        var isIOS =
+          /iP(hone|ad|od)/.test(navigator.userAgent) ||
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+        function isNativeFs() {
+          return !!(
+            document.fullscreenElement ||
+            document.webkitFullscreenElement ||
+            document.mozFullScreenElement ||
+            document.msFullscreenElement
+          );
+        }
+
+        function hasNativeFsApi() {
+          var docEl = document.documentElement;
+          return !!(
+            docEl && (
+              docEl.requestFullscreen ||
+              docEl.webkitRequestFullscreen ||
+              docEl.mozRequestFullScreen ||
+              docEl.msRequestFullscreen
+            )
+          );
+        }
+
+        var done = false;
+        var cover = null;
+        var restoring = false;
+        var settleTimer = null;
+
+        function cleanupListeners() {
+          document.removeEventListener('fullscreenchange', onFsChange);
+          document.removeEventListener('webkitfullscreenchange', onFsChange);
+          window.removeEventListener('DOMContentLoaded', checkState);
+          window.removeEventListener('load', onPageLoad);
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+        }
+
+        function removeCover() {
+          if (cover && cover.parentNode) {
+            cover.parentNode.removeChild(cover);
+          }
+          cover = null;
+        }
+
+        function finish() {
+          done = true;
+          removeCover();
+          cleanupListeners();
+        }
+
+        function stopBubble(e) {
+          e.stopPropagation();
+        }
+
+        function tryEnterFullscreen() {
+          var docEl = document.documentElement;
+          var req =
+            docEl.requestFullscreen ||
+            docEl.webkitRequestFullscreen ||
+            docEl.mozRequestFullScreen ||
+            docEl.msRequestFullscreen;
+
+          if (req) {
+            try {
+              var ret = req === docEl.requestFullscreen
+                ? req.call(docEl, { navigationUI: 'hide' })
+                : req.call(docEl);
+              if (ret && typeof ret.then === 'function') {
+                return ret.then(function() { return true; }).catch(function() {
+                  try {
+                    var ret2 = req.call(docEl);
+                    if (ret2 && typeof ret2.then === 'function') {
+                      return ret2.then(function() { return true; }).catch(function() { return false; });
+                    }
+                    return true;
+                  } catch (_) {
+                    return false;
+                  }
+                });
+              }
+              return Promise.resolve(true);
+            } catch (_) {
+              return Promise.resolve(false);
+            }
+          }
+          return Promise.resolve(false);
+        }
+
+        function applyIosImmersiveNudge() {
+          try {
+            var docEl = document.documentElement;
+            var prevMinH = docEl.style.minHeight;
+            docEl.style.minHeight = 'calc(100lvh + 1px)';
+            setTimeout(function() {
+              window.scrollTo(0, 1);
+              setTimeout(function() {
+                docEl.style.minHeight = prevMinH;
+              }, 250);
+            }, 50);
+          } catch (_) {}
+        }
+
+        function onCoverClick(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          if (restoring) return;
+          restoring = true;
+
+          tryEnterFullscreen().then(function(ok) {
+            restoring = false;
+            if (ok || isNativeFs()) {
+              finish();
+            } else if (isIOS || !hasNativeFsApi()) {
+              applyIosImmersiveNudge();
+              finish();
+            }
+          });
+        }
+
+        function showCover() {
+          if (done || cover) return;
+          var el = document.createElement('fs-restore-cover');
+          var s = el.style;
+          s.setProperty('all', 'initial', 'important');
+          s.setProperty('position', 'fixed', 'important');
+          s.setProperty('top', '0', 'important');
+          s.setProperty('left', '0', 'important');
+          s.setProperty('right', '0', 'important');
+          s.setProperty('bottom', '0', 'important');
+          s.setProperty('width', '100vw', 'important');
+          s.setProperty('height', '100vh', 'important');
+          s.setProperty('height', '100dvh', 'important');
+          s.setProperty('background', '#000000', 'important');
+          s.setProperty('background-color', '#000000', 'important');
+          s.setProperty('z-index', '2147483647', 'important');
+          s.setProperty('display', 'block', 'important');
+          s.setProperty('opacity', '1', 'important');
+          s.setProperty('visibility', 'visible', 'important');
+          s.setProperty('pointer-events', 'auto', 'important');
+          s.setProperty('cursor', 'pointer', 'important');
+          s.setProperty('touch-action', 'manipulation', 'important');
+          s.setProperty('-webkit-tap-highlight-color', 'transparent', 'important');
+          s.setProperty('user-select', 'none', 'important');
+          s.setProperty('-webkit-user-select', 'none', 'important');
+
+          el.addEventListener('mousedown', stopBubble);
+          el.addEventListener('mouseup', stopBubble);
+          el.addEventListener('pointerdown', stopBubble);
+          el.addEventListener('pointerup', stopBubble);
+          el.addEventListener('touchstart', stopBubble, { passive: true });
+          el.addEventListener('touchend', stopBubble);
+          el.addEventListener('click', onCoverClick);
+
+          (document.documentElement || document.body).appendChild(el);
+          cover = el;
+        }
+
+        function checkState() {
+          if (done) return;
+          if (isNativeFs()) {
+            removeCover();
+          } else {
+            showCover();
+          }
+        }
+
+        function onFsChange() {
+          if (done) return;
+          if (isNativeFs()) {
+            finish();
+          } else {
+            showCover();
+          }
+        }
+
+        function onPageLoad() {
+          if (done) return;
+          checkState();
+          if (!cover && isNativeFs()) {
+            settleTimer = setTimeout(function() {
+              if (!done && !cover && isNativeFs()) {
+                finish();
+              }
+            }, 800);
+          }
+        }
+
+        document.addEventListener('fullscreenchange', onFsChange);
+        document.addEventListener('webkitfullscreenchange', onFsChange);
+        window.addEventListener('DOMContentLoaded', checkState);
+        window.addEventListener('load', onPageLoad);
+
+        checkState();
+      }
+
+      // ==========================================
+      // 8. 上方畫面＋下方模擬電腦鍵盤工作區引擎
+      // ==========================================
+      function splitKeyboardWorkspace(TARGET_HTML) {
+        var frame = document.getElementById('vk-screen');
+        var kbDock = document.getElementById('vk-dock');
+        var kbBody = document.getElementById('vk-keys');
+        var dragBar = document.getElementById('vk-drag');
+        var btnFull = document.getElementById('vk-mode-full');
+        var btnGame = document.getElementById('vk-mode-game');
+        var btnToggle = document.getElementById('vk-toggle');
+
+        // 寫入上傳的網頁至上方畫面（同源直接改寫文件，不經過外部網路）
+        var fdoc = frame.contentDocument;
+        fdoc.open();
+        fdoc.write(TARGET_HTML);
+        fdoc.close();
+
+        // 同步網頁標題
+        function syncTitle() {
+          try {
+            if (frame.contentDocument && frame.contentDocument.title) {
+              document.title = frame.contentDocument.title;
+            }
+          } catch (_) {}
+        }
+        frame.addEventListener('load', syncTitle);
+        setTimeout(syncTitle, 150);
+
+        // --- 鍵盤狀態 ---
+        var currentMode = 'full';
+        var collapsed = false;
+        var fnActive = false;
+        var capsActive = false;
+        var heldCodes = Object.create(null); // code -> { count, def, repeatTimer, repeatInterval }
+        var touchMap = new Map();            // touchId -> { el, def }
+        var mouseKey = null;                 // { el, def }
+
+        // 完整 PC 鍵盤定義（5 列，支援 Fn 切換 F1-F12 與功能鍵）
+        var FULL_LAYOUT = [
+          [
+            { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1.15, sp: 1 },
+            { l: '1', sl: '!', k: '1', sk: '!', c: 'Digit1', kc: 49, fl: 'F1', fk: 'F1', fc: 'F1', fkc: 112 },
+            { l: '2', sl: '@', k: '2', sk: '@', c: 'Digit2', kc: 50, fl: 'F2', fk: 'F2', fc: 'F2', fkc: 113 },
+            { l: '3', sl: '#', k: '3', sk: '#', c: 'Digit3', kc: 51, fl: 'F3', fk: 'F3', fc: 'F3', fkc: 114 },
+            { l: '4', sl: '$', k: '4', sk: '$', c: 'Digit4', kc: 52, fl: 'F4', fk: 'F4', fc: 'F4', fkc: 115 },
+            { l: '5', sl: '%', k: '5', sk: '%', c: 'Digit5', kc: 53, fl: 'F5', fk: 'F5', fc: 'F5', fkc: 116 },
+            { l: '6', sl: '^', k: '6', sk: '^', c: 'Digit6', kc: 54, fl: 'F6', fk: 'F6', fc: 'F6', fkc: 117 },
+            { l: '7', sl: '&', k: '7', sk: '&', c: 'Digit7', kc: 55, fl: 'F7', fk: 'F7', fc: 'F7', fkc: 118 },
+            { l: '8', sl: '*', k: '8', sk: '*', c: 'Digit8', kc: 56, fl: 'F8', fk: 'F8', fc: 'F8', fkc: 119 },
+            { l: '9', sl: '(', k: '9', sk: '(', c: 'Digit9', kc: 57, fl: 'F9', fk: 'F9', fc: 'F9', fkc: 120 },
+            { l: '0', sl: ')', k: '0', sk: ')', c: 'Digit0', kc: 48, fl: 'F10', fk: 'F10', fc: 'F10', fkc: 121 },
+            { l: '-', sl: '_', k: '-', sk: '_', c: 'Minus', kc: 189, fl: 'F11', fk: 'F11', fc: 'F11', fkc: 122 },
+            { l: '=', sl: '+', k: '=', sk: '+', c: 'Equal', kc: 187, fl: 'F12', fk: 'F12', fc: 'F12', fkc: 123 },
+            { l: '⌫', k: 'Backspace', c: 'Backspace', kc: 8, w: 1.45, sp: 1, fl: 'Del', fk: 'Delete', fc: 'Delete', fkc: 46 }
+          ],
+          [
+            { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1.35, sp: 1 },
+            { l: 'q', k: 'q', c: 'KeyQ', kc: 81, alpha: 1 },
+            { l: 'w', k: 'w', c: 'KeyW', kc: 87, alpha: 1 },
+            { l: 'e', k: 'e', c: 'KeyE', kc: 69, alpha: 1 },
+            { l: 'r', k: 'r', c: 'KeyR', kc: 82, alpha: 1 },
+            { l: 't', k: 't', c: 'KeyT', kc: 84, alpha: 1 },
+            { l: 'y', k: 'y', c: 'KeyY', kc: 89, alpha: 1 },
+            { l: 'u', k: 'u', c: 'KeyU', kc: 85, alpha: 1 },
+            { l: 'i', k: 'i', c: 'KeyI', kc: 73, alpha: 1 },
+            { l: 'o', k: 'o', c: 'KeyO', kc: 79, alpha: 1 },
+            { l: 'p', k: 'p', c: 'KeyP', kc: 80, alpha: 1 },
+            { l: '[', sl: '{', k: '[', sk: '{', c: 'BracketLeft', kc: 219, fl: 'Home', fk: 'Home', fc: 'Home', fkc: 36 },
+            { l: ']', sl: '}', k: ']', sk: '}', c: 'BracketRight', kc: 221, fl: 'End', fk: 'End', fc: 'End', fkc: 35 },
+            { l: '\\', sl: '|', k: '\\', sk: '|', c: 'Backslash', kc: 220, w: 1.25, fl: 'Ins', fk: 'Insert', fc: 'Insert', fkc: 45 }
+          ],
+          [
+            { l: 'Caps', k: 'CapsLock', c: 'CapsLock', kc: 20, w: 1.55, sp: 1, toggle: 'caps' },
+            { l: 'a', k: 'a', c: 'KeyA', kc: 65, alpha: 1 },
+            { l: 's', k: 's', c: 'KeyS', kc: 83, alpha: 1 },
+            { l: 'd', k: 'd', c: 'KeyD', kc: 68, alpha: 1 },
+            { l: 'f', k: 'f', c: 'KeyF', kc: 70, alpha: 1 },
+            { l: 'g', k: 'g', c: 'KeyG', kc: 71, alpha: 1 },
+            { l: 'h', k: 'h', c: 'KeyH', kc: 72, alpha: 1 },
+            { l: 'j', k: 'j', c: 'KeyJ', kc: 74, alpha: 1 },
+            { l: 'k', k: 'k', c: 'KeyK', kc: 75, alpha: 1 },
+            { l: 'l', k: 'l', c: 'KeyL', kc: 76, alpha: 1 },
+            { l: ';', sl: ':', k: ';', sk: ':', c: 'Semicolon', kc: 186, fl: 'PgUp', fk: 'PageUp', fc: 'PageUp', fkc: 33 },
+            { l: "'", sl: '"', k: "'", sk: '"', c: 'Quote', kc: 222, fl: 'PgDn', fk: 'PageDown', fc: 'PageDown', fkc: 34 },
+            { l: 'Enter', k: 'Enter', c: 'Enter', kc: 13, w: 1.95, sp: 1 }
+          ],
+          [
+            { l: 'Shift', k: 'Shift', c: 'ShiftLeft', kc: 16, w: 1.9, sp: 1, mod: 'shift' },
+            { l: 'z', k: 'z', c: 'KeyZ', kc: 90, alpha: 1 },
+            { l: 'x', k: 'x', c: 'KeyX', kc: 88, alpha: 1 },
+            { l: 'c', k: 'c', c: 'KeyC', kc: 67, alpha: 1 },
+            { l: 'v', k: 'v', c: 'KeyV', kc: 86, alpha: 1 },
+            { l: 'b', k: 'b', c: 'KeyB', kc: 66, alpha: 1 },
+            { l: 'n', k: 'n', c: 'KeyN', kc: 78, alpha: 1 },
+            { l: 'm', k: 'm', c: 'KeyM', kc: 77, alpha: 1 },
+            { l: ',', sl: '<', k: ',', sk: '<', c: 'Comma', kc: 188 },
+            { l: '.', sl: '>', k: '.', sk: '>', c: 'Period', kc: 190 },
+            { l: '/', sl: '?', k: '/', sk: '?', c: 'Slash', kc: 191 },
+            { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, w: 1.2, sp: 1 },
+            { l: 'Shift', k: 'Shift', c: 'ShiftRight', kc: 16, w: 1.35, sp: 1, mod: 'shift' }
+          ],
+          [
+            { l: 'Fn', c: '__FN__', w: 1.15, sp: 1, toggle: 'fn' },
+            { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, w: 1.3, sp: 1, mod: 'ctrl' },
+            { l: 'Alt', k: 'Alt', c: 'AltLeft', kc: 18, w: 1.2, sp: 1, mod: 'alt' },
+            { l: 'Win', k: 'Meta', c: 'MetaLeft', kc: 91, w: 1.2, sp: 1, mod: 'meta' },
+            { l: 'Space', k: ' ', c: 'Space', kc: 32, w: 4.5, sp: 1 },
+            { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, w: 1.15, sp: 1 },
+            { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, w: 1.15, sp: 1 },
+            { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, w: 1.15, sp: 1 }
+          ]
+        ];
+
+        // 遊戲專用精簡大鍵盤（WASD＋方向鍵＋常用功能鍵）
+        var GAME_LAYOUT = [
+          [
+            { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1, sp: 1 },
+            { l: 'Q', k: 'q', c: 'KeyQ', kc: 81, alpha: 1, w: 1 },
+            { l: 'W', k: 'w', c: 'KeyW', kc: 87, alpha: 1, w: 1.2, accent: 1 },
+            { l: 'E', k: 'e', c: 'KeyE', kc: 69, alpha: 1, w: 1 },
+            { l: 'R', k: 'r', c: 'KeyR', kc: 82, alpha: 1, w: 1 },
+            { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1, sp: 1 },
+            { l: 'Z', k: 'z', c: 'KeyZ', kc: 90, alpha: 1, w: 1 },
+            { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, w: 1.2, accent: 1 },
+            { l: 'X', k: 'x', c: 'KeyX', kc: 88, alpha: 1, w: 1 }
+          ],
+          [
+            { l: 'Shift', k: 'Shift', c: 'ShiftLeft', kc: 16, w: 1.1, sp: 1, mod: 'shift' },
+            { l: 'A', k: 'a', c: 'KeyA', kc: 65, alpha: 1, w: 1.1, accent: 1 },
+            { l: 'S', k: 's', c: 'KeyS', kc: 83, alpha: 1, w: 1.1, accent: 1 },
+            { l: 'D', k: 'd', c: 'KeyD', kc: 68, alpha: 1, w: 1.1, accent: 1 },
+            { l: 'F', k: 'f', c: 'KeyF', kc: 70, alpha: 1, w: 1 },
+            { l: 'C', k: 'c', c: 'KeyC', kc: 67, alpha: 1, w: 1 },
+            { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, w: 1.1, accent: 1 },
+            { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, w: 1.1, accent: 1 },
+            { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, w: 1.1, accent: 1 }
+          ],
+          [
+            { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, w: 1.3, sp: 1, mod: 'ctrl' },
+            { l: 'Alt', k: 'Alt', c: 'AltLeft', kc: 18, w: 1.1, sp: 1, mod: 'alt' },
+            { l: 'Space', k: ' ', c: 'Space', kc: 32, w: 3.6, sp: 1 },
+            { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.9 },
+            { l: '2', k: '2', c: 'Digit2', kc: 50, w: 0.9 },
+            { l: 'Enter', k: 'Enter', c: 'Enter', kc: 13, w: 1.6, sp: 1 }
+          ]
+        ];
+
+        function isShiftHeld() {
+          return !!(heldCodes.ShiftLeft || heldCodes.ShiftRight);
+        }
+        function isCtrlHeld() {
+          return !!(heldCodes.ControlLeft || heldCodes.ControlRight);
+        }
+        function isAltHeld() {
+          return !!(heldCodes.AltLeft || heldCodes.AltRight);
+        }
+        function isMetaHeld() {
+          return !!(heldCodes.MetaLeft || heldCodes.MetaRight);
+        }
+
+        function resolveKeyInfo(def) {
+          if (fnActive && def.fk) {
+            return { key: def.fk, code: def.fc, keyCode: def.fkc, label: def.fl };
+          }
+          var shift = isShiftHeld();
+          if (def.alpha) {
+            var upper = shift !== capsActive;
+            var ch = upper ? def.k.toUpperCase() : def.k.toLowerCase();
+            return { key: ch, code: def.c, keyCode: def.kc, label: upper ? def.l.toUpperCase() : def.l.toLowerCase() };
+          }
+          if (shift && def.sk) {
+            return { key: def.sk, code: def.c, keyCode: def.kc, label: def.sl || def.sk };
+          }
+          return { key: def.k, code: def.c, keyCode: def.kc, label: def.l };
+        }
+
+        function updateKeyLabels() {
+          var btns = kbBody.querySelectorAll('.vk-key');
+          for (var i = 0; i < btns.length; i++) {
+            var btn = btns[i];
+            var def = btn._vkDef;
+            if (!def) continue;
+            if (def.toggle === 'fn') {
+              btn.classList.toggle('toggled', fnActive);
+              continue;
+            }
+            if (def.toggle === 'caps') {
+              btn.classList.toggle('toggled', capsActive);
+              continue;
+            }
+            var info = resolveKeyInfo(def);
+            var mainEl = btn.querySelector('.vk-main');
+            if (mainEl) mainEl.textContent = info.label;
+            var subEl = btn.querySelector('.vk-sub');
+            if (subEl) {
+              subEl.textContent = fnActive ? '' : (def.fl || def.sl || '');
+            }
+          }
+        }
+
+        function createSyntheticKeyEvent(win, type, info, isRepeat) {
+          var init = {
+            key: info.key,
+            code: info.code,
+            location: (info.code === 'ShiftRight' || info.code === 'ControlRight' || info.code === 'AltRight') ? 2 : 0,
+            ctrlKey: isCtrlHeld(),
+            shiftKey: isShiftHeld(),
+            altKey: isAltHeld(),
+            metaKey: isMetaHeld(),
+            repeat: !!isRepeat,
+            bubbles: true,
+            cancelable: true,
+            composed: true
+          };
+          var Ctor = win.KeyboardEvent || window.KeyboardEvent;
+          var ev = new Ctor(type, init);
+          var charCode = (type === 'keypress' && info.key && info.key.length === 1)
+            ? info.key.charCodeAt(0)
+            : (type === 'keypress' && info.key === 'Enter' ? 13 : 0);
+          var legacyCode = type === 'keypress' ? (charCode || info.keyCode) : info.keyCode;
+          try {
+            Object.defineProperty(ev, 'keyCode', { get: function() { return legacyCode; } });
+            Object.defineProperty(ev, 'which', { get: function() { return legacyCode; } });
+            Object.defineProperty(ev, 'charCode', { get: function() { return charCode; } });
+          } catch (_) {}
+          return ev;
+        }
+
+        function setNativeInputValue(win, el, val) {
+          var proto = el.tagName === 'TEXTAREA'
+            ? (win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype)
+            : (win.HTMLInputElement && win.HTMLInputElement.prototype);
+          var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && desc.set) desc.set.call(el, val);
+          else el.value = val;
+        }
+
+        function applyTextInputMutation(win, doc, el, info) {
+          if (isCtrlHeld() || isAltHeld() || isMetaHeld()) return;
+          var isTextInput =
+            el &&
+            ((el.tagName === 'TEXTAREA' && !el.readOnly && !el.disabled) ||
+              (el.tagName === 'INPUT' &&
+                !el.readOnly &&
+                !el.disabled &&
+                /^(text|search|url|tel|password|email|number)$/i.test(el.type || 'text')));
+
+          if (isTextInput) {
+            var val = el.value || '';
+            var start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+            var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
+            var nextVal = null;
+            var nextPos = start;
+            var inputType = 'insertText';
+            var data = null;
+
+            if (info.key && info.key.length === 1) {
+              nextVal = val.slice(0, start) + info.key + val.slice(end);
+              nextPos = start + info.key.length;
+              data = info.key;
+            } else if (info.key === 'Backspace') {
+              inputType = 'deleteContentBackward';
+              if (start !== end) {
+                nextVal = val.slice(0, start) + val.slice(end);
+                nextPos = start;
+              } else if (start > 0) {
+                nextVal = val.slice(0, start - 1) + val.slice(end);
+                nextPos = start - 1;
+              }
+            } else if (info.key === 'Delete') {
+              inputType = 'deleteContentForward';
+              if (start !== end) {
+                nextVal = val.slice(0, start) + val.slice(end);
+                nextPos = start;
+              } else if (end < val.length) {
+                nextVal = val.slice(0, start) + val.slice(end + 1);
+                nextPos = start;
+              }
+            } else if (info.key === 'Enter') {
+              if (el.tagName === 'TEXTAREA') {
+                inputType = 'insertLineBreak';
+                nextVal = val.slice(0, start) + '\n' + val.slice(end);
+                nextPos = start + 1;
+              } else if (el.form) {
+                try {
+                  if (el.form.requestSubmit) el.form.requestSubmit();
+                  else el.form.submit();
+                } catch (_) {}
+              }
+            } else if (info.key === 'ArrowLeft') {
+              try { el.setSelectionRange(Math.max(0, start - 1), Math.max(0, start - 1)); } catch (_) {}
+            } else if (info.key === 'ArrowRight') {
+              try { el.setSelectionRange(Math.min(val.length, end + 1), Math.min(val.length, end + 1)); } catch (_) {}
+            } else if (info.key === 'Home') {
+              try { el.setSelectionRange(0, 0); } catch (_) {}
+            } else if (info.key === 'End') {
+              try { el.setSelectionRange(val.length, val.length); } catch (_) {}
+            }
+
+            if (nextVal !== null) {
+              setNativeInputValue(win, el, nextVal);
+              try { el.setSelectionRange(nextPos, nextPos); } catch (_) {}
+              try {
+                var InpCtor = win.InputEvent || win.Event || Event;
+                el.dispatchEvent(new InpCtor('input', { bubbles: true, cancelable: false, data: data, inputType: inputType }));
+              } catch (_) {
+                el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true }));
+              }
+            }
+            return;
+          }
+
+          if (el && el.isContentEditable) {
+            try {
+              if (info.key && info.key.length === 1) {
+                doc.execCommand('insertText', false, info.key);
+              } else if (info.key === 'Backspace') {
+                doc.execCommand('delete', false);
+              } else if (info.key === 'Delete') {
+                doc.execCommand('forwardDelete', false);
+              } else if (info.key === 'Enter') {
+                doc.execCommand('insertLineBreak', false);
+              }
+            } catch (_) {}
+          }
+        }
+
+        function dispatchToScreen(type, info, isRepeat) {
+          var win = frame.contentWindow;
+          var doc = frame.contentDocument;
+          if (!win || !doc) return;
+
+          var active = doc.activeElement;
+          var target = (active && active !== doc.body) ? active : (doc.body || doc.documentElement || win);
+          var ev = createSyntheticKeyEvent(win, type, info, isRepeat);
+          var notCanceled = target.dispatchEvent(ev);
+
+          if (type === 'keydown' && notCanceled) {
+            if ((info.key && info.key.length === 1) || info.key === 'Enter') {
+              var pressEv = createSyntheticKeyEvent(win, 'keypress', info, isRepeat);
+              target.dispatchEvent(pressEv);
+            }
+            if (active && active !== doc.body) {
+              applyTextInputMutation(win, doc, active, info);
+            }
+          }
+        }
+
+        function setKeyVisualPressed(code, pressed) {
+          var btns = kbBody.querySelectorAll('.vk-key[data-code="' + code + '"]');
+          for (var i = 0; i < btns.length; i++) {
+            btns[i].classList.toggle('pressed', pressed);
+          }
+        }
+
+        function pressKey(def) {
+          if (!def) return;
+          if (def.toggle === 'fn') {
+            fnActive = !fnActive;
+            updateKeyLabels();
+            return;
+          }
+          if (def.toggle === 'caps') {
+            capsActive = !capsActive;
+            updateKeyLabels();
+            var capsInfo = resolveKeyInfo(def);
+            dispatchToScreen('keydown', capsInfo, false);
+            dispatchToScreen('keyup', capsInfo, false);
+            return;
+          }
+
+          var info = resolveKeyInfo(def);
+          var code = info.code;
+
+          if (heldCodes[code]) {
+            heldCodes[code].count++;
+            return;
+          }
+
+          var state = {
+            count: 1,
+            info: info,
+            def: def,
+            repeatTimer: null,
+            repeatInterval: null
+          };
+          heldCodes[code] = state;
+          setKeyVisualPressed(def.c, true);
+          if (def.mod === 'shift') updateKeyLabels();
+
+          dispatchToScreen('keydown', info, false);
+
+          // 長按自動連發（模擬實體電腦鍵盤行為，修飾鍵除外）
+          if (!def.mod) {
+            state.repeatTimer = setTimeout(function() {
+              if (!heldCodes[code]) return;
+              state.repeatInterval = setInterval(function() {
+                if (!heldCodes[code]) return;
+                dispatchToScreen('keydown', state.info, true);
+              }, 55);
+            }, 380);
+          }
+        }
+
+        function releaseKey(def, force) {
+          if (!def || def.toggle) return;
+          // 找出實際被按下的 code（處理按下期間切換 Fn 的情況）
+          var code = heldCodes[def.c] ? def.c : (def.fc && heldCodes[def.fc] ? def.fc : null);
+          if (!code || !heldCodes[code]) return;
+
+          var state = heldCodes[code];
+          state.count--;
+          if (!force && state.count > 0) return;
+
+          if (state.repeatTimer) clearTimeout(state.repeatTimer);
+          if (state.repeatInterval) clearInterval(state.repeatInterval);
+          var info = state.info;
+          delete heldCodes[code];
+
+          setKeyVisualPressed(def.c, false);
+          if (def.mod === 'shift') updateKeyLabels();
+          dispatchToScreen('keyup', info, false);
+        }
+
+        function releaseAllKeys() {
+          var codes = Object.keys(heldCodes);
+          for (var i = 0; i < codes.length; i++) {
+            var st = heldCodes[codes[i]];
+            if (st) releaseKey(st.def, true);
+          }
+          touchMap.clear();
+          mouseKey = null;
+        }
+
+        function renderKeyboard() {
+          releaseAllKeys();
+          kbBody.innerHTML = '';
+          kbBody.className = 'vk-keys mode-' + currentMode;
+          var rows = currentMode === 'game' ? GAME_LAYOUT : FULL_LAYOUT;
+
+          for (var r = 0; r < rows.length; r++) {
+            var rowEl = document.createElement('div');
+            rowEl.className = 'vk-row';
+            var keys = rows[r];
+
+            for (var k = 0; k < keys.length; k++) {
+              var def = keys[k];
+              var btn = document.createElement('div');
+              btn.className = 'vk-key' + (def.sp ? ' vk-special' : '') + (def.accent ? ' vk-accent' : '');
+              btn.style.flexGrow = String(def.w || 1);
+              btn.setAttribute('data-code', def.c);
+              btn._vkDef = def;
+
+              if (def.fl || def.sl) {
+                var sub = document.createElement('span');
+                sub.className = 'vk-sub';
+                btn.appendChild(sub);
+              }
+              var main = document.createElement('span');
+              main.className = 'vk-main';
+              main.textContent = def.l;
+              btn.appendChild(main);
+
+              rowEl.appendChild(btn);
+            }
+            kbBody.appendChild(rowEl);
+          }
+          updateKeyLabels();
+        }
+
+        // --- 多點觸控支援（可同時按住 Shift + W + 空白鍵等組合） ---
+        kbBody.addEventListener('touchstart', function(e) {
+          e.preventDefault();
+          for (var i = 0; i < e.changedTouches.length; i++) {
+            var t = e.changedTouches[i];
+            var keyEl = t.target && t.target.closest ? t.target.closest('.vk-key') : null;
+            if (keyEl && keyEl._vkDef) {
+              touchMap.set(t.identifier, { el: keyEl, def: keyEl._vkDef });
+              pressKey(keyEl._vkDef);
+            }
+          }
+        }, { passive: false });
+
+        kbBody.addEventListener('touchmove', function(e) {
+          e.preventDefault();
+          for (var i = 0; i < e.changedTouches.length; i++) {
+            var t = e.changedTouches[i];
+            var prev = touchMap.get(t.identifier);
+            var hit = document.elementFromPoint(t.clientX, t.clientY);
+            var nextEl = hit && hit.closest ? hit.closest('.vk-key') : null;
+
+            if (prev && prev.el !== nextEl) {
+              releaseKey(prev.def, false);
+              touchMap.delete(t.identifier);
+              if (nextEl && nextEl._vkDef && !nextEl._vkDef.toggle) {
+                touchMap.set(t.identifier, { el: nextEl, def: nextEl._vkDef });
+                pressKey(nextEl._vkDef);
+              }
+            } else if (!prev && nextEl && nextEl._vkDef && !nextEl._vkDef.toggle) {
+              touchMap.set(t.identifier, { el: nextEl, def: nextEl._vkDef });
+              pressKey(nextEl._vkDef);
+            }
+          }
+        }, { passive: false });
+
+        function handleTouchEndOrCancel(e) {
+          e.preventDefault();
+          for (var i = 0; i < e.changedTouches.length; i++) {
+            var t = e.changedTouches[i];
+            var prev = touchMap.get(t.identifier);
+            if (prev) {
+              releaseKey(prev.def, false);
+              touchMap.delete(t.identifier);
+            }
+          }
+        }
+        kbBody.addEventListener('touchend', handleTouchEndOrCancel, { passive: false });
+        kbBody.addEventListener('touchcancel', handleTouchEndOrCancel, { passive: false });
+
+        // --- 桌機滑鼠支援（不搶走上方畫面的焦點） ---
+        kbBody.addEventListener('mousedown', function(e) {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          var keyEl = e.target && e.target.closest ? e.target.closest('.vk-key') : null;
+          if (keyEl && keyEl._vkDef) {
+            if (mouseKey) releaseKey(mouseKey.def, false);
+            mouseKey = { el: keyEl, def: keyEl._vkDef };
+            pressKey(keyEl._vkDef);
+          }
+        });
+
+        window.addEventListener('mouseup', function() {
+          if (mouseKey) {
+            releaseKey(mouseKey.def, false);
+            mouseKey = null;
+          }
+        });
+
+        window.addEventListener('blur', releaseAllKeys);
+        document.addEventListener('visibilitychange', function() {
+          if (document.hidden) releaseAllKeys();
+        });
+
+        // --- 工具列切換模式與拖曳調整高度 ---
+        btnFull.addEventListener('click', function() {
+          currentMode = 'full';
+          collapsed = false;
+          kbDock.classList.remove('collapsed');
+          btnFull.classList.add('active');
+          btnGame.classList.remove('active');
+          btnToggle.textContent = '收合';
+          renderKeyboard();
+        });
+
+        btnGame.addEventListener('click', function() {
+          currentMode = 'game';
+          collapsed = false;
+          kbDock.classList.remove('collapsed');
+          btnGame.classList.add('active');
+          btnFull.classList.remove('active');
+          btnToggle.textContent = '收合';
+          renderKeyboard();
+        });
+
+        btnToggle.addEventListener('click', function() {
+          collapsed = !collapsed;
+          kbDock.classList.toggle('collapsed', collapsed);
+          btnToggle.textContent = collapsed ? '展開鍵盤' : '收合';
+          if (collapsed) releaseAllKeys();
+        });
+
+        // 拖曳分隔線調整鍵盤高度
+        var dragging = false;
+        var dragStartY = 0;
+        var dragStartH = 0;
+
+        function startDrag(clientY) {
+          if (collapsed) return;
+          dragging = true;
+          dragStartY = clientY;
+          dragStartH = kbDock.getBoundingClientRect().height;
+          frame.style.pointerEvents = 'none';
+        }
+        function moveDrag(clientY) {
+          if (!dragging) return;
+          var dy = dragStartY - clientY;
+          var maxH = Math.floor(window.innerHeight * 0.65);
+          var nextH = Math.max(150, Math.min(maxH, dragStartH + dy));
+          kbDock.style.height = nextH + 'px';
+        }
+        function endDrag() {
+          if (!dragging) return;
+          dragging = false;
+          frame.style.pointerEvents = '';
+        }
+
+        dragBar.addEventListener('mousedown', function(e) {
+          if (e.target.closest('button')) return;
+          e.preventDefault();
+          startDrag(e.clientY);
+        });
+        window.addEventListener('mousemove', function(e) { moveDrag(e.clientY); });
+        window.addEventListener('mouseup', endDrag);
+
+        dragBar.addEventListener('touchstart', function(e) {
+          if (e.target.closest('button') || e.touches.length !== 1) return;
+          startDrag(e.touches[0].clientY);
+        }, { passive: true });
+        window.addEventListener('touchmove', function(e) {
+          if (!dragging || e.touches.length !== 1) return;
+          moveDrag(e.touches[0].clientY);
+        }, { passive: true });
+        window.addEventListener('touchend', endDrag);
+        window.addEventListener('touchcancel', endDrag);
+
+        renderKeyboard();
+      }
+
+      function buildWorkspaceDocument(targetHtml, shouldGuardFs) {
+        const fsScriptTag = shouldGuardFs
+          ? `<script>(${fsRestoreGuard.toString()})();<` + `/script>`
+          : '';
+        const safeTargetJson = JSON.stringify(targetHtml).replace(/</g, '\\u003c');
+        const bootScriptTag =
+          `<script>(${splitKeyboardWorkspace.toString()})(${safeTargetJson});<` + `/script>`;
+
+        return `<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#000000" />
+  <title></title>
+  ${fsScriptTag}
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      background: #000000;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    #vk-app {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      background: #000000;
+    }
+
+    #vk-screen-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      background: #000000;
+    }
+
+    #vk-screen {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: #ffffff;
+    }
+
+    #vk-dock {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: clamp(210px, 34dvh, 300px);
+      background: #141518;
+      border-top: 1px solid #2b2e36;
+      padding-bottom: env(safe-area-inset-bottom);
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    #vk-dock.collapsed {
+      height: auto !important;
+    }
+
+    #vk-dock.collapsed #vk-keys {
+      display: none;
+    }
+
+    #vk-drag {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      height: 30px;
+      padding: 0 8px;
+      background: #1c1e24;
+      border-bottom: 1px solid #262930;
+      cursor: ns-resize;
+      touch-action: none;
+    }
+
+    .vk-bar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .vk-pill {
+      height: 22px;
+      padding: 0 9px;
+      border: 1px solid #353944;
+      border-radius: 5px;
+      background: #252830;
+      color: #c9ced8;
+      font-size: 11px;
+      line-height: 20px;
+      cursor: pointer;
+    }
+
+    .vk-pill.active {
+      background: #3b82f6;
+      border-color: #60a5fa;
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .vk-grip {
+      width: 34px;
+      height: 4px;
+      border-radius: 999px;
+      background: #484d5b;
+      pointer-events: none;
+    }
+
+    #vk-keys {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 5px 4px 6px;
+      touch-action: none;
+    }
+
+    .vk-row {
+      flex: 1 1 0;
+      min-height: 0;
+      display: flex;
+      gap: 3px;
+    }
+
+    .vk-key {
+      position: relative;
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      background: #2c2f38;
+      border: 1px solid #3b3f4c;
+      box-shadow: 0 2px 0 #0a0b0d;
+      color: #f3f5f8;
+      font-size: clamp(11px, 2.9vw, 15px);
+      font-weight: 500;
+      cursor: pointer;
+      overflow: hidden;
+      transition: background-color 0.04s ease, transform 0.04s ease;
+    }
+
+    .vk-key.vk-special {
+      background: #21242c;
+      color: #d0d5df;
+      font-size: clamp(10px, 2.4vw, 13px);
+    }
+
+    .vk-key.vk-accent {
+      background: #28354a;
+      border-color: #3e5578;
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .vk-key.pressed {
+      background: #3b82f6 !important;
+      border-color: #93c5fd !important;
+      color: #ffffff !important;
+      transform: translateY(1px);
+      box-shadow: 0 0 0 #0a0b0d;
+    }
+
+    .vk-key.toggled {
+      background: #2563eb;
+      border-color: #60a5fa;
+      color: #ffffff;
+    }
+
+    .vk-main {
+      pointer-events: none;
+      white-space: nowrap;
+      line-height: 1;
+    }
+
+    .vk-sub {
+      position: absolute;
+      top: 2px;
+      right: 3px;
+      font-size: clamp(7px, 1.7vw, 9px);
+      color: rgba(255, 255, 255, 0.42);
+      pointer-events: none;
+      line-height: 1;
+    }
+
+    #vk-keys.mode-game {
+      gap: 6px;
+      padding: 6px;
+    }
+
+    #vk-keys.mode-game .vk-row {
+      gap: 6px;
+    }
+
+    #vk-keys.mode-game .vk-key {
+      font-size: clamp(13px, 3.6vw, 18px);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="vk-app">
+    <div id="vk-screen-wrap">
+      <iframe id="vk-screen" title="Uploaded Page" allowfullscreen></iframe>
+    </div>
+    <div id="vk-dock">
+      <div id="vk-drag" title="上下拖曳可調整鍵盤高度">
+        <div class="vk-bar-group">
+          <button id="vk-mode-full" class="vk-pill active" type="button">全鍵盤</button>
+          <button id="vk-mode-game" class="vk-pill" type="button">遊戲鍵</button>
+        </div>
+        <div class="vk-grip"></div>
+        <div class="vk-bar-group">
+          <button id="vk-toggle" class="vk-pill" type="button">收合</button>
+        </div>
+      </div>
+      <div id="vk-keys"></div>
+    </div>
+  </div>
+  ${bootScriptTag}
+</body>
+</html>`;
+      }
+
+      // ==========================================
+      // 9. 壓縮檔打包與替換整個網頁文件
+      // ==========================================
+      function createRuntimeBridgeScript(currentHtmlPath, assetObj, htmlObj) {
+        const payload = JSON.stringify({
+          current: currentHtmlPath,
+          assets: assetObj,
+          htmls: htmlObj
+        }).replace(/</g, '\\u003c');
+        return `(${vfsBootstrap.toString()})(${payload});`;
+      }
+
+      function rewriteHtmlDocument(htmlText, htmlPath, urlMap) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(htmlText, 'text/html');
+
+        const attrTargets = [
+          ['[src]', 'src'],
+          ['[href]', 'href'],
+          ['[poster]', 'poster'],
+          ['[data]', 'data']
+        ];
+
+        for (const [selector, attr] of attrTargets) {
+          doc.querySelectorAll(selector).forEach(el => {
+            if (el.tagName === 'A' && attr === 'href') {
+              const res = normalizePath(htmlPath, el.getAttribute('href'));
+              if (res && /\.(html?|htm)$/i.test(res.path)) return;
+            }
+            const val = el.getAttribute(attr);
+            const mapped = lookupAssetUrl(htmlPath, val, urlMap);
+            if (mapped) el.setAttribute(attr, mapped);
+          });
+        }
+
+        doc.querySelectorAll('*').forEach(el => {
+          const xhref = el.getAttribute('xlink:href');
+          if (xhref) {
+            const mapped = lookupAssetUrl(htmlPath, xhref, urlMap);
+            if (mapped) el.setAttribute('xlink:href', mapped);
+          }
+        });
+
+        doc.querySelectorAll('[srcset]').forEach(el => {
+          const srcset = el.getAttribute('srcset');
+          if (!srcset) return;
+          const rewritten = srcset
+            .split(',')
+            .map(part => {
+              const tokens = part.trim().split(/\s+/);
+              if (!tokens[0]) return part;
+              const mapped = lookupAssetUrl(htmlPath, tokens[0], urlMap);
+              if (mapped) tokens[0] = mapped;
+              return tokens.join(' ');
+            })
+            .join(', ');
+          el.setAttribute('srcset', rewritten);
+        });
+
+        doc.querySelectorAll('[style]').forEach(el => {
+          const styleVal = el.getAttribute('style');
+          if (styleVal && styleVal.includes('url(')) {
+            el.setAttribute('style', rewriteCssText(styleVal, htmlPath, urlMap));
+          }
+        });
+
+        doc.querySelectorAll('style').forEach(styleEl => {
+          styleEl.textContent = rewriteCssText(styleEl.textContent || '', htmlPath, urlMap);
+        });
+
+        doc.querySelectorAll('script[type="module"]:not([src])').forEach(scriptEl => {
+          scriptEl.textContent = rewriteJsText(scriptEl.textContent || '', htmlPath, urlMap);
+        });
+
+        return doc;
+      }
+
+      async function buildFromZip(arrayBuffer) {
+        const files = await unzipFile(arrayBuffer);
+        if (files.size === 0) {
+          throw new Error('壓縮檔內沒有任何可用檔案');
+        }
+
+        const decoder = new TextDecoder('utf-8');
+        const urlMap = new Map();
+        const cssFiles = [];
+        const jsFiles = [];
+        const htmlFiles = [];
+
+        for (const [path, bytes] of files.entries()) {
+          const lower = path.toLowerCase();
+          if (lower.endsWith('.css')) cssFiles.push(path);
+          else if (lower.endsWith('.js') || lower.endsWith('.mjs')) jsFiles.push(path);
+          else if (lower.endsWith('.html') || lower.endsWith('.htm')) htmlFiles.push(path);
+
+          const blob = new Blob([bytes], { type: getMimeType(path) });
+          urlMap.set(path, URL.createObjectURL(blob));
+        }
+
+        if (htmlFiles.length === 0) {
+          throw new Error('壓縮檔內找不到 HTML 入口檔（如 index.html）');
+        }
+
+        htmlFiles.sort((a, b) => {
+          const aIsIndex = /(^|\/)index\.html?$/i.test(a) ? 0 : 1;
+          const bIsIndex = /(^|\/)index\.html?$/i.test(b) ? 0 : 1;
+          if (aIsIndex !== bIsIndex) return aIsIndex - bIsIndex;
+          return a.split('/').length - b.split('/').length || a.localeCompare(b);
+        });
+        const entryPath = htmlFiles[0];
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (const cssPath of cssFiles) {
+            const text = decoder.decode(files.get(cssPath));
+            const rewritten = rewriteCssText(text, cssPath, urlMap);
+            urlMap.set(cssPath, URL.createObjectURL(new Blob([rewritten], { type: 'text/css; charset=utf-8' })));
+          }
+        }
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (const jsPath of jsFiles) {
+            const text = decoder.decode(files.get(jsPath));
+            const rewritten = rewriteJsText(text, jsPath, urlMap);
+            urlMap.set(jsPath, URL.createObjectURL(new Blob([rewritten], { type: 'application/javascript; charset=utf-8' })));
+          }
+        }
+
+        const parsedDocs = new Map();
+        const finalHtmlObj = {};
+        for (const htmlPath of htmlFiles) {
+          const rawHtml = decoder.decode(files.get(htmlPath));
+          const doc = rewriteHtmlDocument(rawHtml, htmlPath, urlMap);
+          parsedDocs.set(htmlPath, doc);
+          const htmlStr = '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+          finalHtmlObj[htmlPath] = htmlStr;
+          urlMap.set(htmlPath, URL.createObjectURL(new Blob([htmlStr], { type: 'text/html; charset=utf-8' })));
+        }
+
+        const assetObj = Object.fromEntries(urlMap.entries());
+        const blobToPath = {};
+        for (const [p, u] of urlMap.entries()) {
+          blobToPath[u] = p;
+        }
+
+        const entryDoc = parsedDocs.get(entryPath);
+        const bridgeScript = entryDoc.createElement('script');
+        bridgeScript.textContent = createRuntimeBridgeScript(entryPath, assetObj, finalHtmlObj);
+        const head = entryDoc.head || entryDoc.documentElement;
+        head.insertBefore(bridgeScript, head.firstChild);
+
+        return {
+          html: '<!DOCTYPE html>\n' + entryDoc.documentElement.outerHTML,
+          blobToPath
+        };
+      }
+
+      function injectScriptIntoHtml(htmlStr, scriptCode) {
+        const safeCode = scriptCode.replace(/<\/script/gi, '<\\/script');
+        const tag = `<script>${safeCode}<` + `/script>`;
+        if (/<head[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<head[^>]*>/i, m => m + tag);
+        }
+        if (/<html[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<html[^>]*>/i, m => m + tag);
+        }
+        if (/<!DOCTYPE[^>]*>/i.test(htmlStr)) {
+          return htmlStr.replace(/<!DOCTYPE[^>]*>/i, m => m + tag);
+        }
+        return tag + htmlStr;
+      }
+
+      function replaceEntirePage(newHtml, blobToPath = {}) {
+        const shouldGuardFs = wantedFullscreen;
+        detachLauncherListeners();
+
+        let targetPageHtml = newHtml;
+        if (shouldGuardFs) {
+          clearStoredErrors();
+          const errCfg = JSON.stringify({
+            storageKey: ERR_STORAGE_KEY,
+            wnamePrefix: ERR_WNAME_PREFIX,
+            blobToPath
+          }).replace(/</g, '\\u003c');
+
+          targetPageHtml = injectScriptIntoHtml(
+            targetPageHtml,
+            `(${errorMonitorGuard.toString()})(${errCfg});`
+          );
+        }
+
+        const workspaceHtml = buildWorkspaceDocument(targetPageHtml, shouldGuardFs);
+
+        document.open();
+        document.write(workspaceHtml);
+        document.close();
+      }
+
+      async function handleFileChange(e) {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+
+        try {
+          const nameLower = file.name.toLowerCase();
+          const buf = await file.arrayBuffer();
+          const headBytes = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+          const isZipSignature =
+            headBytes.length >= 4 &&
+            headBytes[0] === 0x50 &&
+            headBytes[1] === 0x4b &&
+            (headBytes[2] === 0x03 || headBytes[2] === 0x05);
+
+          if (nameLower.endsWith('.zip') || isZipSignature) {
+            const built = await buildFromZip(buf);
+            replaceEntirePage(built.html, built.blobToPath);
+          } else if (nameLower.endsWith('.html') || nameLower.endsWith('.htm') || file.type === 'text/html') {
+            const htmlText = new TextDecoder('utf-8').decode(buf);
+            replaceEntirePage(htmlText);
+          } else {
+            const msg = '請選擇 .html 或 .zip 壓縮檔';
+            recordLauncherError('Launcher Error', msg);
+            showToast(msg);
+          }
+        } catch (err) {
+          const msg = '載入失敗：' + (err && err.message ? err.message : String(err));
+          recordLauncherError('Launcher Error', msg, err && err.stack ? err.stack : '');
+          showToast(msg, 4000);
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
