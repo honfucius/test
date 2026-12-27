@@ -534,6 +534,9 @@
         mp4: 'video/mp4',
         webm: 'video/webm',
         wasm: 'application/wasm',
+        glb: 'model/gltf-binary',
+        gltf: 'model/gltf+json',
+        bin: 'application/octet-stream',
         xml: 'application/xml',
         txt: 'text/plain; charset=utf-8',
         md: 'text/plain; charset=utf-8',
@@ -1065,17 +1068,405 @@
             if (typeof window.__FS_ERR_REBUILD__ === 'function') {
               errTag = '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>';
             }
+            var vplTag = '';
+            if (typeof window.__VPL_REBUILD__ === 'function') {
+              vplTag = '<script>' + window.__VPL_REBUILD__() + '<' + '/script>';
+            }
             var nextHtml = VFS.htmls[r.path];
             if (/<head[^>]*>/i.test(nextHtml)) {
-              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + bootTag; });
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + vplTag + bootTag; });
             } else {
-              nextHtml = errTag + bootTag + nextHtml;
+              nextHtml = errTag + vplTag + bootTag + nextHtml;
             }
             document.open();
             document.write(nextHtml);
             document.close();
           }
         }, true);
+      }
+
+      // ==========================================
+      // 5.5 手機版虛擬 Pointer Lock ＋ 觸控滑動轉視角引擎
+      // ==========================================
+      function pointerLockPolyfill() {
+        var isTouchDevice =
+          /iP(hone|ad|od)|Android|Mobile/i.test(navigator.userAgent) ||
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ||
+          (window.matchMedia &&
+            window.matchMedia('(pointer: coarse)').matches &&
+            !window.matchMedia('(pointer: fine)').matches);
+
+        var nativeReq =
+          Element.prototype.requestPointerLock ||
+          Element.prototype.webkitRequestPointerLock ||
+          Element.prototype.mozRequestPointerLock ||
+          null;
+
+        var nativeExit =
+          Document.prototype.exitPointerLock ||
+          Document.prototype.webkitExitPointerLock ||
+          Document.prototype.mozExitPointerLock ||
+          null;
+
+        var nativeElDesc =
+          Object.getOwnPropertyDescriptor(Document.prototype, 'pointerLockElement') ||
+          Object.getOwnPropertyDescriptor(document, 'pointerLockElement') ||
+          Object.getOwnPropertyDescriptor(Document.prototype, 'webkitPointerLockElement') ||
+          Object.getOwnPropertyDescriptor(Document.prototype, 'mozPointerLockElement') ||
+          null;
+
+        var virtualLockedEl = null;
+        var savedTouchAction = '';
+        var sensitivity = 1.6;
+        var mouseButtonsMask = 0;
+        var lookTouch = null;
+        var lockEngagedAt = 0;
+        var lockListeners = [];
+
+        function getNativeLockEl() {
+          if (nativeElDesc && nativeElDesc.get) {
+            try { return nativeElDesc.get.call(document); } catch (_) {}
+          }
+          return null;
+        }
+
+        function getCurrentLockEl() {
+          return virtualLockedEl || getNativeLockEl();
+        }
+
+        function getMouseTarget() {
+          return getCurrentLockEl() || document.querySelector('canvas') || document.body || document.documentElement;
+        }
+
+        function notifyLockState() {
+          var locked = !!getCurrentLockEl();
+          for (var i = 0; i < lockListeners.length; i++) {
+            try { lockListeners[i](locked); } catch (_) {}
+          }
+        }
+
+        function dispatchLockChange() {
+          ['pointerlockchange', 'webkitpointerlockchange', 'mozpointerlockchange'].forEach(function(type) {
+            try {
+              document.dispatchEvent(new Event(type, { bubbles: true }));
+            } catch (_) {}
+          });
+          notifyLockState();
+        }
+
+        function defineLockProp(prop) {
+          try {
+            var origDesc =
+              Object.getOwnPropertyDescriptor(Document.prototype, prop) ||
+              Object.getOwnPropertyDescriptor(document, prop);
+            if (origDesc && origDesc.configurable === false) return;
+            Object.defineProperty(document, prop, {
+              configurable: true,
+              get: function() {
+                if (virtualLockedEl) return virtualLockedEl;
+                return origDesc && origDesc.get ? origDesc.get.call(document) : null;
+              }
+            });
+          } catch (_) {}
+        }
+
+        defineLockProp('pointerLockElement');
+        defineLockProp('webkitPointerLockElement');
+        defineLockProp('mozPointerLockElement');
+
+        function engageVirtualLock(el) {
+          if (!el || el.nodeType !== 1) {
+            el = document.querySelector('canvas') || document.body || document.documentElement;
+          }
+          if (virtualLockedEl === el) {
+            notifyLockState();
+            return Promise.resolve();
+          }
+          if (virtualLockedEl && virtualLockedEl.style) {
+            virtualLockedEl.style.touchAction = savedTouchAction;
+          }
+          virtualLockedEl = el;
+          lockEngagedAt = Date.now();
+          if (el && el.style) {
+            savedTouchAction = el.style.touchAction || '';
+            el.style.touchAction = 'none';
+          }
+          return new Promise(function(resolve) {
+            setTimeout(function() {
+              if (virtualLockedEl === el) {
+                dispatchLockChange();
+              }
+              resolve();
+            }, 0);
+          });
+        }
+
+        function releaseVirtualLock() {
+          if (!virtualLockedEl) return;
+          var prev = virtualLockedEl;
+          virtualLockedEl = null;
+          lookTouch = null;
+          if (prev && prev.style) {
+            prev.style.touchAction = savedTouchAction;
+          }
+          savedTouchAction = '';
+          dispatchLockChange();
+        }
+
+        function patchedRequestPointerLock() {
+          var self = this;
+          var args = arguments;
+
+          if (!nativeReq || isTouchDevice) {
+            return engageVirtualLock(self);
+          }
+
+          try {
+            var ret = nativeReq.apply(self, args);
+            if (ret && typeof ret.then === 'function') {
+              return ret.then(function(res) {
+                notifyLockState();
+                return res;
+              }).catch(function() {
+                return engageVirtualLock(self);
+              });
+            }
+            setTimeout(notifyLockState, 60);
+            return Promise.resolve();
+          } catch (_) {
+            return engageVirtualLock(self);
+          }
+        }
+
+        function patchedExitPointerLock() {
+          if (virtualLockedEl) {
+            releaseVirtualLock();
+            return;
+          }
+          if (nativeExit) {
+            try { nativeExit.call(document); } catch (_) {}
+          }
+        }
+
+        ['requestPointerLock', 'webkitRequestPointerLock', 'mozRequestPointerLock'].forEach(function(fn) {
+          try { Element.prototype[fn] = patchedRequestPointerLock; } catch (_) {}
+        });
+
+        ['exitPointerLock', 'webkitExitPointerLock', 'mozExitPointerLock'].forEach(function(fn) {
+          try { Document.prototype[fn] = patchedExitPointerLock; } catch (_) {}
+        });
+
+        function createMouseEvent(type, opts) {
+          var cx = Math.floor(window.innerWidth / 2);
+          var cy = Math.floor(window.innerHeight / 2);
+          var dx = opts.dx || 0;
+          var dy = opts.dy || 0;
+          var btn = typeof opts.button === 'number' ? opts.button : 0;
+          var btns = typeof opts.buttons === 'number' ? opts.buttons : mouseButtonsMask;
+          var ev = new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: window,
+            clientX: cx,
+            clientY: cy,
+            screenX: cx,
+            screenY: cy,
+            button: btn,
+            buttons: btns,
+            movementX: dx,
+            movementY: dy
+          });
+          try {
+            Object.defineProperty(ev, 'movementX', { get: function() { return dx; } });
+            Object.defineProperty(ev, 'movementY', { get: function() { return dy; } });
+            Object.defineProperty(ev, 'webkitMovementX', { get: function() { return dx; } });
+            Object.defineProperty(ev, 'webkitMovementY', { get: function() { return dy; } });
+            Object.defineProperty(ev, 'mozMovementX', { get: function() { return dx; } });
+            Object.defineProperty(ev, 'mozMovementY', { get: function() { return dy; } });
+          } catch (_) {}
+          return ev;
+        }
+
+        function createPointerEvent(type, opts) {
+          if (typeof PointerEvent === 'undefined') return null;
+          var cx = Math.floor(window.innerWidth / 2);
+          var cy = Math.floor(window.innerHeight / 2);
+          var btn = typeof opts.button === 'number' ? opts.button : 0;
+          var btns = typeof opts.buttons === 'number' ? opts.buttons : mouseButtonsMask;
+          try {
+            return new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              view: window,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+              clientX: cx,
+              clientY: cy,
+              screenX: cx,
+              screenY: cy,
+              button: btn,
+              buttons: btns
+            });
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function setMouseButton(btnIndex, pressed) {
+          var bit = btnIndex === 0 ? 1 : (btnIndex === 2 ? 2 : 4);
+          var target = getMouseTarget();
+          if (!target) return;
+
+          if (pressed) {
+            mouseButtonsMask |= bit;
+            var pd = createPointerEvent('pointerdown', { button: btnIndex, buttons: mouseButtonsMask });
+            if (pd) target.dispatchEvent(pd);
+            target.dispatchEvent(createMouseEvent('mousedown', { button: btnIndex, buttons: mouseButtonsMask }));
+          } else {
+            mouseButtonsMask &= ~bit;
+            var pu = createPointerEvent('pointerup', { button: btnIndex, buttons: mouseButtonsMask });
+            if (pu) target.dispatchEvent(pu);
+            target.dispatchEvent(createMouseEvent('mouseup', { button: btnIndex, buttons: mouseButtonsMask }));
+            if (btnIndex === 0) {
+              target.dispatchEvent(createMouseEvent('click', { button: 0, buttons: mouseButtonsMask }));
+            } else if (btnIndex === 2) {
+              target.dispatchEvent(createMouseEvent('contextmenu', { button: 2, buttons: mouseButtonsMask }));
+            }
+          }
+        }
+
+        function sendWheel(deltaY) {
+          var target = getMouseTarget();
+          if (!target) return;
+          var cx = Math.floor(window.innerWidth / 2);
+          var cy = Math.floor(window.innerHeight / 2);
+          try {
+            var we = new WheelEvent('wheel', {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              view: window,
+              clientX: cx,
+              clientY: cy,
+              deltaX: 0,
+              deltaY: deltaY,
+              deltaMode: 0
+            });
+            target.dispatchEvent(we);
+          } catch (_) {
+            target.dispatchEvent(new Event('wheel', { bubbles: true, cancelable: true }));
+          }
+        }
+
+        // 虛擬鎖定期間：在畫面上滑動手指轉視角、輕點快射
+        document.addEventListener('touchstart', function(e) {
+          if (!virtualLockedEl) return;
+          if (Date.now() - lockEngagedAt < 120) return;
+          if (lookTouch) return;
+          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a')) {
+            return;
+          }
+          var t = e.changedTouches[0];
+          if (!t) return;
+          e.preventDefault();
+          lookTouch = {
+            id: t.identifier,
+            x: t.clientX,
+            y: t.clientY,
+            startX: t.clientX,
+            startY: t.clientY,
+            startTime: Date.now(),
+            moved: false
+          };
+        }, { capture: true, passive: false });
+
+        document.addEventListener('touchmove', function(e) {
+          if (!virtualLockedEl || !lookTouch) return;
+          for (var i = 0; i < e.changedTouches.length; i++) {
+            var t = e.changedTouches[i];
+            if (t.identifier !== lookTouch.id) continue;
+            e.preventDefault();
+            var rawDx = t.clientX - lookTouch.x;
+            var rawDy = t.clientY - lookTouch.y;
+            lookTouch.x = t.clientX;
+            lookTouch.y = t.clientY;
+            if (!lookTouch.moved && Math.hypot(t.clientX - lookTouch.startX, t.clientY - lookTouch.startY) > 7) {
+              lookTouch.moved = true;
+            }
+            var dx = rawDx * sensitivity;
+            var dy = rawDy * sensitivity;
+            if (dx !== 0 || dy !== 0) {
+              var target = getMouseTarget();
+              if (target) {
+                target.dispatchEvent(createMouseEvent('mousemove', { dx: dx, dy: dy, button: 0, buttons: mouseButtonsMask }));
+              }
+            }
+            break;
+          }
+        }, { capture: true, passive: false });
+
+        function endLookTouch(e) {
+          if (!lookTouch) return;
+          for (var i = 0; i < e.changedTouches.length; i++) {
+            var t = e.changedTouches[i];
+            if (t.identifier !== lookTouch.id) continue;
+            var info = lookTouch;
+            lookTouch = null;
+            if (virtualLockedEl) {
+              e.preventDefault();
+              // 短暫輕點且未滑動：模擬滑鼠左鍵點射
+              if (e.type === 'touchend' && !info.moved && (Date.now() - info.startTime) < 230 && !(mouseButtonsMask & 1)) {
+                setMouseButton(0, true);
+                setTimeout(function() {
+                  setMouseButton(0, false);
+                }, 45);
+              }
+            }
+            break;
+          }
+        }
+
+        document.addEventListener('touchend', endLookTouch, { capture: true, passive: false });
+        document.addEventListener('touchcancel', endLookTouch, { capture: true, passive: false });
+
+        // 按下 Esc 鍵自動退出虛擬 Pointer Lock
+        window.addEventListener('keydown', function(e) {
+          if (virtualLockedEl && (e.key === 'Escape' || e.code === 'Escape')) {
+            releaseVirtualLock();
+          }
+        }, true);
+
+        document.addEventListener('pointerlockchange', notifyLockState);
+        document.addEventListener('webkitpointerlockchange', notifyLockState);
+
+        window.__VPL__ = {
+          isLocked: function() { return !!getCurrentLockEl(); },
+          toggleLock: function() {
+            if (getCurrentLockEl()) {
+              document.exitPointerLock();
+            } else {
+              var target = document.querySelector('canvas') || document.body || document.documentElement;
+              if (target && target.requestPointerLock) target.requestPointerLock();
+            }
+          },
+          setSensitivity: function(v) { sensitivity = Number(v) || 1.6; },
+          getSensitivity: function() { return sensitivity; },
+          setMouseButton: setMouseButton,
+          wheel: sendWheel,
+          onLockChange: function(cb) {
+            if (typeof cb === 'function') {
+              lockListeners.push(cb);
+              cb(!!getCurrentLockEl());
+            }
+          }
+        };
+
+        window.__VPL_REBUILD__ = function() {
+          return '(' + pointerLockPolyfill.toString() + ')();';
+        };
       }
 
       // ==========================================
@@ -1492,7 +1883,7 @@
       }
 
       // ==========================================
-      // 8. 上方畫面＋下方模擬電腦鍵盤工作區引擎
+      // 8. 上方畫面＋下方模擬電腦鍵盤＆滑鼠控制引擎
       // ==========================================
       function splitKeyboardWorkspace(TARGET_HTML) {
         var frame = document.getElementById('vk-screen');
@@ -1501,35 +1892,71 @@
         var dragBar = document.getElementById('vk-drag');
         var btnFull = document.getElementById('vk-mode-full');
         var btnGame = document.getElementById('vk-mode-game');
+        var btnSens = document.getElementById('vk-sens');
+        var btnLock = document.getElementById('vk-lock');
         var btnToggle = document.getElementById('vk-toggle');
 
-        // 寫入上傳的網頁至上方畫面（同源直接改寫文件，不經過外部網路）
+        var SENS_STEPS = [0.8, 1.2, 1.6, 2.2, 3.0];
+        var sensIdx = 2; // 預設 1.6x
+
+        function getVpl() {
+          try {
+            return frame.contentWindow && frame.contentWindow.__VPL__ ? frame.contentWindow.__VPL__ : null;
+          } catch (_) {
+            return null;
+          }
+        }
+
+        function bindVplBridge() {
+          var vpl = getVpl();
+          if (!vpl) return;
+          vpl.setSensitivity(SENS_STEPS[sensIdx]);
+          vpl.onLockChange(function(locked) {
+            btnLock.classList.toggle('locked', !!locked);
+            btnLock.textContent = locked ? '視角鎖定中' : '鎖定視角';
+          });
+        }
+
         var fdoc = frame.contentDocument;
         fdoc.open();
         fdoc.write(TARGET_HTML);
         fdoc.close();
+        bindVplBridge();
 
-        // 同步網頁標題
         function syncTitle() {
           try {
             if (frame.contentDocument && frame.contentDocument.title) {
               document.title = frame.contentDocument.title;
             }
           } catch (_) {}
+          bindVplBridge();
         }
         frame.addEventListener('load', syncTitle);
-        setTimeout(syncTitle, 150);
+        setTimeout(syncTitle, 180);
+
+        btnSens.addEventListener('click', function() {
+          sensIdx = (sensIdx + 1) % SENS_STEPS.length;
+          var val = SENS_STEPS[sensIdx];
+          btnSens.textContent = '靈敏' + val + 'x';
+          var vpl = getVpl();
+          if (vpl) vpl.setSensitivity(val);
+        });
+
+        btnLock.addEventListener('click', function() {
+          var vpl = getVpl();
+          if (vpl) vpl.toggleLock();
+        });
 
         // --- 鍵盤狀態 ---
         var currentMode = 'full';
         var collapsed = false;
         var fnActive = false;
         var capsActive = false;
-        var heldCodes = Object.create(null); // code -> { count, def, repeatTimer, repeatInterval }
-        var touchMap = new Map();            // touchId -> { el, def }
-        var mouseKey = null;                 // { el, def }
+        var heldCodes = Object.create(null);
+        var touchMap = new Map();
+        var mouseKey = null;
 
-        // 完整 PC 鍵盤定義（5 列，支援 Fn 切換 F1-F12 與功能鍵）
+        // 完整 PC 鍵盤（5 列，支援 Fn 切換 F1-F12 與功能鍵）
         var FULL_LAYOUT = [
           [
             { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1.15, sp: 1 },
@@ -1605,52 +2032,45 @@
           ]
         ];
 
-        // 遊戲專用精簡大鍵盤（WASD＋方向鍵＋常用功能鍵）
+        // FPS／遊戲專用大鍵盤（WASD＋滑鼠左鍵射擊／右鍵開鏡／滾輪切槍＋武器數字鍵）
         var GAME_LAYOUT = [
           [
             { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1, sp: 1 },
+            { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.9 },
+            { l: '2', k: '2', c: 'Digit2', kc: 50, w: 0.9 },
+            { l: '3', k: '3', c: 'Digit3', kc: 51, w: 0.9 },
             { l: 'Q', k: 'q', c: 'KeyQ', kc: 81, alpha: 1, w: 1 },
-            { l: 'W', k: 'w', c: 'KeyW', kc: 87, alpha: 1, w: 1.2, accent: 1 },
+            { l: 'W', k: 'w', c: 'KeyW', kc: 87, alpha: 1, w: 1.25, accent: 1 },
             { l: 'E', k: 'e', c: 'KeyE', kc: 69, alpha: 1, w: 1 },
             { l: 'R', k: 'r', c: 'KeyR', kc: 82, alpha: 1, w: 1 },
-            { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1, sp: 1 },
-            { l: 'Z', k: 'z', c: 'KeyZ', kc: 90, alpha: 1, w: 1 },
-            { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, w: 1.2, accent: 1 },
-            { l: 'X', k: 'x', c: 'KeyX', kc: 88, alpha: 1, w: 1 }
+            { l: '切槍', c: '__WHEEL_DOWN__', wheelDelta: 120, w: 1.15, sp: 1 }
           ],
           [
             { l: 'Shift', k: 'Shift', c: 'ShiftLeft', kc: 16, w: 1.1, sp: 1, mod: 'shift' },
-            { l: 'A', k: 'a', c: 'KeyA', kc: 65, alpha: 1, w: 1.1, accent: 1 },
-            { l: 'S', k: 's', c: 'KeyS', kc: 83, alpha: 1, w: 1.1, accent: 1 },
-            { l: 'D', k: 'd', c: 'KeyD', kc: 68, alpha: 1, w: 1.1, accent: 1 },
-            { l: 'F', k: 'f', c: 'KeyF', kc: 70, alpha: 1, w: 1 },
-            { l: 'C', k: 'c', c: 'KeyC', kc: 67, alpha: 1, w: 1 },
-            { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, w: 1.1, accent: 1 },
-            { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, w: 1.1, accent: 1 },
-            { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, w: 1.1, accent: 1 }
+            { l: 'A', k: 'a', c: 'KeyA', kc: 65, alpha: 1, w: 1.15, accent: 1 },
+            { l: 'S', k: 's', c: 'KeyS', kc: 83, alpha: 1, w: 1.15, accent: 1 },
+            { l: 'D', k: 'd', c: 'KeyD', kc: 68, alpha: 1, w: 1.15, accent: 1 },
+            { l: 'F', k: 'f', c: 'KeyF', kc: 70, alpha: 1, w: 0.95 },
+            { l: 'G', k: 'g', c: 'KeyG', kc: 71, alpha: 1, w: 0.95 },
+            { l: '左鍵 射擊', c: '__MOUSE_LMB__', mouseBtn: 0, w: 1.85, fire: 1 },
+            { l: '右鍵 瞄準', c: '__MOUSE_RMB__', mouseBtn: 2, w: 1.5, aim: 1 }
           ],
           [
-            { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, w: 1.3, sp: 1, mod: 'ctrl' },
-            { l: 'Alt', k: 'Alt', c: 'AltLeft', kc: 18, w: 1.1, sp: 1, mod: 'alt' },
-            { l: 'Space', k: ' ', c: 'Space', kc: 32, w: 3.6, sp: 1 },
-            { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.9 },
-            { l: '2', k: '2', c: 'Digit2', kc: 50, w: 0.9 },
-            { l: 'Enter', k: 'Enter', c: 'Enter', kc: 13, w: 1.6, sp: 1 }
+            { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, w: 1.15, sp: 1, mod: 'ctrl' },
+            { l: 'B', k: 'b', c: 'KeyB', kc: 66, alpha: 1, w: 0.9 },
+            { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1.0, sp: 1 },
+            { l: 'Space', k: ' ', c: 'Space', kc: 32, w: 2.75, sp: 1 },
+            { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, w: 0.95, sp: 1 },
+            { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, w: 0.95, sp: 1 },
+            { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, w: 0.95, sp: 1 },
+            { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, w: 0.95, sp: 1 }
           ]
         ];
 
-        function isShiftHeld() {
-          return !!(heldCodes.ShiftLeft || heldCodes.ShiftRight);
-        }
-        function isCtrlHeld() {
-          return !!(heldCodes.ControlLeft || heldCodes.ControlRight);
-        }
-        function isAltHeld() {
-          return !!(heldCodes.AltLeft || heldCodes.AltRight);
-        }
-        function isMetaHeld() {
-          return !!(heldCodes.MetaLeft || heldCodes.MetaRight);
-        }
+        function isShiftHeld() { return !!(heldCodes.ShiftLeft || heldCodes.ShiftRight); }
+        function isCtrlHeld() { return !!(heldCodes.ControlLeft || heldCodes.ControlRight); }
+        function isAltHeld() { return !!(heldCodes.AltLeft || heldCodes.AltRight); }
+        function isMetaHeld() { return !!(heldCodes.MetaLeft || heldCodes.MetaRight); }
 
         function resolveKeyInfo(def) {
           if (fnActive && def.fk) {
@@ -1682,13 +2102,14 @@
               btn.classList.toggle('toggled', capsActive);
               continue;
             }
+            if (typeof def.mouseBtn === 'number' || typeof def.wheelDelta === 'number') {
+              continue;
+            }
             var info = resolveKeyInfo(def);
             var mainEl = btn.querySelector('.vk-main');
             if (mainEl) mainEl.textContent = info.label;
             var subEl = btn.querySelector('.vk-sub');
-            if (subEl) {
-              subEl.textContent = fnActive ? '' : (def.fl || def.sl || '');
-            }
+            if (subEl) subEl.textContent = fnActive ? '' : (def.fl || def.sl || '');
           }
         }
 
@@ -1806,15 +2227,10 @@
 
           if (el && el.isContentEditable) {
             try {
-              if (info.key && info.key.length === 1) {
-                doc.execCommand('insertText', false, info.key);
-              } else if (info.key === 'Backspace') {
-                doc.execCommand('delete', false);
-              } else if (info.key === 'Delete') {
-                doc.execCommand('forwardDelete', false);
-              } else if (info.key === 'Enter') {
-                doc.execCommand('insertLineBreak', false);
-              }
+              if (info.key && info.key.length === 1) doc.execCommand('insertText', false, info.key);
+              else if (info.key === 'Backspace') doc.execCommand('delete', false);
+              else if (info.key === 'Delete') doc.execCommand('forwardDelete', false);
+              else if (info.key === 'Enter') doc.execCommand('insertLineBreak', false);
             } catch (_) {}
           }
         }
@@ -1863,6 +2279,28 @@
             return;
           }
 
+          // 虛擬滑鼠滾輪（切槍）
+          if (typeof def.wheelDelta === 'number') {
+            setKeyVisualPressed(def.c, true);
+            var vplW = getVpl();
+            if (vplW) vplW.wheel(def.wheelDelta);
+            heldCodes[def.c] = { count: 1, def: def, isWheel: true };
+            return;
+          }
+
+          // 虛擬滑鼠按鍵（左鍵開火 / 右鍵開鏡）
+          if (typeof def.mouseBtn === 'number') {
+            if (heldCodes[def.c]) {
+              heldCodes[def.c].count++;
+              return;
+            }
+            heldCodes[def.c] = { count: 1, def: def, isMouse: true };
+            setKeyVisualPressed(def.c, true);
+            var vplM = getVpl();
+            if (vplM) vplM.setMouseButton(def.mouseBtn, true);
+            return;
+          }
+
           var info = resolveKeyInfo(def);
           var code = info.code;
 
@@ -1884,7 +2322,6 @@
 
           dispatchToScreen('keydown', info, false);
 
-          // 長按自動連發（模擬實體電腦鍵盤行為，修飾鍵除外）
           if (!def.mod) {
             state.repeatTimer = setTimeout(function() {
               if (!heldCodes[code]) return;
@@ -1898,7 +2335,6 @@
 
         function releaseKey(def, force) {
           if (!def || def.toggle) return;
-          // 找出實際被按下的 code（處理按下期間切換 Fn 的情況）
           var code = heldCodes[def.c] ? def.c : (def.fc && heldCodes[def.fc] ? def.fc : null);
           if (!code || !heldCodes[code]) return;
 
@@ -1908,12 +2344,18 @@
 
           if (state.repeatTimer) clearTimeout(state.repeatTimer);
           if (state.repeatInterval) clearInterval(state.repeatInterval);
-          var info = state.info;
           delete heldCodes[code];
-
           setKeyVisualPressed(def.c, false);
+
+          if (state.isWheel) return;
+          if (state.isMouse) {
+            var vplM = getVpl();
+            if (vplM) vplM.setMouseButton(def.mouseBtn, false);
+            return;
+          }
+
           if (def.mod === 'shift') updateKeyLabels();
-          dispatchToScreen('keyup', info, false);
+          dispatchToScreen('keyup', state.info, false);
         }
 
         function releaseAllKeys() {
@@ -1940,7 +2382,12 @@
             for (var k = 0; k < keys.length; k++) {
               var def = keys[k];
               var btn = document.createElement('div');
-              btn.className = 'vk-key' + (def.sp ? ' vk-special' : '') + (def.accent ? ' vk-accent' : '');
+              var cls = 'vk-key';
+              if (def.sp) cls += ' vk-special';
+              if (def.accent) cls += ' vk-accent';
+              if (def.fire) cls += ' vk-fire';
+              if (def.aim) cls += ' vk-aim';
+              btn.className = cls;
               btn.style.flexGrow = String(def.w || 1);
               btn.setAttribute('data-code', def.c);
               btn._vkDef = def;
@@ -1962,7 +2409,7 @@
           updateKeyLabels();
         }
 
-        // --- 多點觸控支援（可同時按住 Shift + W + 空白鍵等組合） ---
+        // --- 多點觸控（支援同時按住 W＋射擊，並用另一指在上方畫面轉視角） ---
         kbBody.addEventListener('touchstart', function(e) {
           e.preventDefault();
           for (var i = 0; i < e.changedTouches.length; i++) {
@@ -2011,7 +2458,6 @@
         kbBody.addEventListener('touchend', handleTouchEndOrCancel, { passive: false });
         kbBody.addEventListener('touchcancel', handleTouchEndOrCancel, { passive: false });
 
-        // --- 桌機滑鼠支援（不搶走上方畫面的焦點） ---
         kbBody.addEventListener('mousedown', function(e) {
           if (e.button !== 0) return;
           e.preventDefault();
@@ -2059,11 +2505,10 @@
         btnToggle.addEventListener('click', function() {
           collapsed = !collapsed;
           kbDock.classList.toggle('collapsed', collapsed);
-          btnToggle.textContent = collapsed ? '展開鍵盤' : '收合';
+          btnToggle.textContent = collapsed ? '展開' : '收合';
           if (collapsed) releaseAllKeys();
         });
 
-        // 拖曳分隔線調整鍵盤高度
         var dragging = false;
         var dragStartY = 0;
         var dragStartH = 0;
@@ -2167,7 +2612,7 @@
       width: 100%;
       height: 100%;
       border: none;
-      background: #ffffff;
+      background: #000000;
     }
 
     #vk-dock {
@@ -2197,9 +2642,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      height: 30px;
-      padding: 0 8px;
+      gap: 6px;
+      height: 32px;
+      padding: 0 6px;
       background: #1c1e24;
       border-bottom: 1px solid #262930;
       cursor: ns-resize;
@@ -2209,18 +2654,19 @@
     .vk-bar-group {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
     }
 
     .vk-pill {
       height: 22px;
-      padding: 0 9px;
+      padding: 0 7px;
       border: 1px solid #353944;
       border-radius: 5px;
       background: #252830;
       color: #c9ced8;
       font-size: 11px;
       line-height: 20px;
+      white-space: nowrap;
       cursor: pointer;
     }
 
@@ -2231,12 +2677,11 @@
       font-weight: 600;
     }
 
-    .vk-grip {
-      width: 34px;
-      height: 4px;
-      border-radius: 999px;
-      background: #484d5b;
-      pointer-events: none;
+    .vk-pill.locked {
+      background: #15803d;
+      border-color: #22c55e;
+      color: #ffffff;
+      font-weight: 600;
     }
 
     #vk-keys {
@@ -2288,6 +2733,22 @@
       font-weight: 600;
     }
 
+    .vk-key.vk-fire {
+      background: #7f1d1d;
+      border-color: #dc2626;
+      color: #ffffff;
+      font-weight: 700;
+      font-size: clamp(11px, 2.8vw, 14px);
+    }
+
+    .vk-key.vk-aim {
+      background: #1e3a5f;
+      border-color: #3b82f6;
+      color: #ffffff;
+      font-weight: 600;
+      font-size: clamp(11px, 2.8vw, 14px);
+    }
+
     .vk-key.pressed {
       background: #3b82f6 !important;
       border-color: #93c5fd !important;
@@ -2324,11 +2785,11 @@
     }
 
     #vk-keys.mode-game .vk-row {
-      gap: 6px;
+      gap: 5px;
     }
 
     #vk-keys.mode-game .vk-key {
-      font-size: clamp(13px, 3.6vw, 18px);
+      font-size: clamp(12px, 3.3vw, 16px);
       border-radius: 8px;
     }
   </style>
@@ -2341,11 +2802,12 @@
     <div id="vk-dock">
       <div id="vk-drag" title="上下拖曳可調整鍵盤高度">
         <div class="vk-bar-group">
-          <button id="vk-mode-full" class="vk-pill active" type="button">全鍵盤</button>
-          <button id="vk-mode-game" class="vk-pill" type="button">遊戲鍵</button>
+          <button id="vk-mode-full" class="vk-pill active" type="button">全鍵</button>
+          <button id="vk-mode-game" class="vk-pill" type="button">遊戲</button>
         </div>
-        <div class="vk-grip"></div>
         <div class="vk-bar-group">
+          <button id="vk-sens" class="vk-pill" type="button">靈敏1.6x</button>
+          <button id="vk-lock" class="vk-pill" type="button">鎖定視角</button>
           <button id="vk-toggle" class="vk-pill" type="button">收合</button>
         </div>
       </div>
@@ -2533,6 +2995,8 @@
         detachLauncherListeners();
 
         let targetPageHtml = newHtml;
+        let injectedScripts = `(${pointerLockPolyfill.toString()})();`;
+
         if (shouldGuardFs) {
           clearStoredErrors();
           const errCfg = JSON.stringify({
@@ -2541,12 +3005,12 @@
             blobToPath
           }).replace(/</g, '\\u003c');
 
-          targetPageHtml = injectScriptIntoHtml(
-            targetPageHtml,
-            `(${errorMonitorGuard.toString()})(${errCfg});`
-          );
+          injectedScripts =
+            `(${errorMonitorGuard.toString()})(${errCfg});\n` +
+            injectedScripts;
         }
 
+        targetPageHtml = injectScriptIntoHtml(targetPageHtml, injectedScripts);
         const workspaceHtml = buildWorkspaceDocument(targetPageHtml, shouldGuardFs);
 
         document.open();
