@@ -1040,7 +1040,6 @@
               if (typeof input === 'string' || input instanceof URL) {
                 return origFetch(mapped, init);
               }
-              // WebKit 安全複製 Request 屬性，避免 mode/cors 與 blob: 衝突
               var reqInit = {};
               if (init && typeof init === 'object') {
                 for (var k in init) {
@@ -1083,23 +1082,21 @@
             var nextVfs = { current: r.path, assets: VFS.assets, htmls: VFS.htmls };
             var nextPayload = JSON.stringify(nextVfs).replace(/</g, '\\u003c');
             var bootTag = '<script>(' + vfsBootstrap.toString() + ')(' + nextPayload + ');<' + '/script>';
-            var errTag = '';
-            if (typeof window.__FS_ERR_REBUILD__ === 'function') {
-              errTag = '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>';
-            }
-            var iosTag = '';
-            if (typeof window.__IOS_COMPAT_REBUILD__ === 'function') {
-              iosTag = '<script>' + window.__IOS_COMPAT_REBUILD__() + '<' + '/script>';
-            }
-            var vplTag = '';
-            if (typeof window.__VPL_REBUILD__ === 'function') {
-              vplTag = '<script>' + window.__VPL_REBUILD__() + '<' + '/script>';
-            }
+            var errTag = typeof window.__FS_ERR_REBUILD__ === 'function'
+              ? '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>' : '';
+            var iosTag = typeof window.__IOS_COMPAT_REBUILD__ === 'function'
+              ? '<script>' + window.__IOS_COMPAT_REBUILD__() + '<' + '/script>' : '';
+            var vplTag = typeof window.__VPL_REBUILD__ === 'function'
+              ? '<script>' + window.__VPL_REBUILD__() + '<' + '/script>' : '';
+            var tapTag = typeof window.__TAP_TRACE_REBUILD__ === 'function'
+              ? '<script>' + window.__TAP_TRACE_REBUILD__() + '<' + '/script>' : '';
             var nextHtml = VFS.htmls[r.path];
             if (/<head[^>]*>/i.test(nextHtml)) {
-              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + iosTag + vplTag + bootTag; });
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) {
+                return m + errTag + iosTag + vplTag + tapTag + bootTag;
+              });
             } else {
-              nextHtml = errTag + iosTag + vplTag + bootTag + nextHtml;
+              nextHtml = errTag + iosTag + vplTag + tapTag + bootTag + nextHtml;
             }
             document.open();
             document.write(nextHtml);
@@ -1109,35 +1106,96 @@
       }
 
       // ==========================================
-      // 5.2 iOS Safari API 相容層（補齊 Android 有但 iPhone 沒有的 API）
+      // 5.2 iOS Safari API 相容層（已修正無條件覆寫 fullscreenElement）
       // ==========================================
       function iosCompatPolyfill() {
+        function tr(tag, msg) {
+          if (typeof window.__VK_TRACE__ === 'function') {
+            try { window.__VK_TRACE__(tag, msg); } catch (_) {}
+          }
+        }
+
+        function patchProtoFn(proto, fn, impl) {
+          if (!proto) return false;
+          try {
+            Object.defineProperty(proto, fn, {
+              configurable: true,
+              writable: true,
+              value: impl
+            });
+            return true;
+          } catch (_) {
+            try {
+              proto[fn] = impl;
+              return true;
+            } catch (__) {
+              return false;
+            }
+          }
+        }
+
+        function defineDocProp(prop, getFn) {
+          var origDesc =
+            Object.getOwnPropertyDescriptor(document, prop) ||
+            Object.getOwnPropertyDescriptor(Document.prototype, prop);
+          var getter = function() { return getFn(origDesc); };
+          try {
+            Object.defineProperty(document, prop, { configurable: true, get: getter });
+            return true;
+          } catch (_) {
+            try {
+              Object.defineProperty(Document.prototype, prop, { configurable: true, get: getter });
+              return true;
+            } catch (__) {
+              return false;
+            }
+          }
+        }
+
         // 1. AudioContext / webkitAudioContext 相容＋resume 防卡死
         if (!window.AudioContext && window.webkitAudioContext) {
           window.AudioContext = window.webkitAudioContext;
+          tr('API', 'Mapped webkitAudioContext -> AudioContext');
         }
         try {
           var AudioCtx = window.AudioContext || window.webkitAudioContext;
           if (AudioCtx && AudioCtx.prototype && typeof AudioCtx.prototype.resume === 'function') {
             var origResume = AudioCtx.prototype.resume;
             AudioCtx.prototype.resume = function() {
+              var self = this;
+              tr('Audio', 'resume() state=' + (self && self.state));
               try {
-                var p = origResume.call(this);
+                var p = origResume.call(self);
                 if (p && typeof p.then === 'function') {
                   return new Promise(function(resolve) {
                     var settled = false;
                     var timer = setTimeout(function() {
-                      if (!settled) { settled = true; resolve(); }
+                      if (!settled) {
+                        settled = true;
+                        tr('Audio', 'resume() timeout 300ms -> resolved');
+                        resolve();
+                      }
                     }, 300);
                     p.then(function() {
-                      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
-                    }, function() {
-                      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
+                      if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        tr('Audio', 'resume() ok state=' + (self && self.state));
+                        resolve();
+                      }
+                    }, function(err) {
+                      if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        tr('Audio', 'resume() rejected: ' + (err && err.message || err));
+                        resolve();
+                      }
                     });
                   });
                 }
                 return Promise.resolve();
-              } catch (_) {
+              } catch (err) {
+                tr('Audio', 'resume() threw: ' + (err && err.message || err));
                 return Promise.resolve();
               }
             };
@@ -1161,7 +1219,7 @@
               Object.defineProperty(navigator, 'keyboard', {
                 configurable: true,
                 value: {
-                  lock: function() { return Promise.resolve(); },
+                  lock: function() { tr('API', 'keyboard.lock() noop'); return Promise.resolve(); },
                   unlock: function() {}
                 }
               });
@@ -1170,6 +1228,7 @@
             try {
               var origKbLock = navigator.keyboard.lock.bind(navigator.keyboard);
               navigator.keyboard.lock = function() {
+                tr('API', 'keyboard.lock()');
                 try {
                   var ret = origKbLock.apply(navigator.keyboard, arguments);
                   return (ret && typeof ret.catch === 'function') ? ret.catch(function() {}) : Promise.resolve();
@@ -1181,15 +1240,19 @@
           }
         }
 
-        // 3. screen.orientation.lock / unlock 相容（iPhone Safari 常拒絕或未實作）
+        // 3. screen.orientation.lock / unlock 相容
         try {
           if (window.ScreenOrientation && ScreenOrientation.prototype && typeof ScreenOrientation.prototype.lock === 'function') {
             var origProtoLock = ScreenOrientation.prototype.lock;
-            ScreenOrientation.prototype.lock = function() {
+            ScreenOrientation.prototype.lock = function(mode) {
+              tr('Orient', 'lock(' + mode + ')');
               try {
                 var ret = origProtoLock.apply(this, arguments);
-                return (ret && typeof ret.catch === 'function') ? ret.catch(function() {}) : Promise.resolve();
-              } catch (_) {
+                return (ret && typeof ret.catch === 'function')
+                  ? ret.catch(function(e) { tr('Orient', 'lock rejected: ' + (e && e.message || e)); })
+                  : Promise.resolve();
+              } catch (e) {
+                tr('Orient', 'lock threw: ' + (e && e.message || e));
                 return Promise.resolve();
               }
             };
@@ -1199,7 +1262,7 @@
               try {
                 Object.defineProperty(screen.orientation, 'lock', {
                   configurable: true,
-                  value: function() { return Promise.resolve(); }
+                  value: function(mode) { tr('Orient', 'lock(' + mode + ') noop'); return Promise.resolve(); }
                 });
               } catch (_) {}
             }
@@ -1218,7 +1281,7 @@
                 value: {
                   type: window.innerWidth >= window.innerHeight ? 'landscape-primary' : 'portrait-primary',
                   angle: typeof window.orientation === 'number' ? window.orientation : 0,
-                  lock: function() { return Promise.resolve(); },
+                  lock: function(mode) { tr('Orient', 'lock(' + mode + ') polyfill'); return Promise.resolve(); },
                   unlock: function() {},
                   addEventListener: function() {},
                   removeEventListener: function() {}
@@ -1228,7 +1291,7 @@
           }
         } catch (_) {}
 
-        // 4. 虛擬 Fullscreen API 相容（iPhone Safari 完全不支援 Element.requestFullscreen）
+        // 4. 虛擬 Fullscreen API（修正：無條件覆寫 fullscreenElement，避免 webkitRequestFullscreen 存在時漏覆寫）
         var virtualFsEl = null;
         var nativeReqFs =
           Element.prototype.requestFullscreen ||
@@ -1247,10 +1310,12 @@
           ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange'].forEach(function(type) {
             try { document.dispatchEvent(new Event(type, { bubbles: true })); } catch (_) {}
           });
+          tr('FS', 'fullscreenchange dispatched active=' + !!virtualFsEl);
         }
 
-        function engageVirtualFs(el) {
+        function engageVirtualFs(el, reason) {
           virtualFsEl = (el && el.nodeType === 1) ? el : (document.documentElement || document.body);
+          tr('FS', 'virtual FS engaged (' + reason + ') on <' + virtualFsEl.tagName + '>');
           setTimeout(dispatchFsChange, 0);
           return Promise.resolve();
         }
@@ -1258,19 +1323,22 @@
         function patchedReqFs() {
           var self = this;
           var args = arguments;
+          tr('FS', 'requestFullscreen() native=' + !!nativeReqFs + ' on <' + (self && self.tagName) + '>');
           if (!nativeReqFs) {
-            return engageVirtualFs(self);
+            return engageVirtualFs(self, 'no-native');
           }
           try {
             var ret = nativeReqFs.apply(self, args);
             if (ret && typeof ret.then === 'function') {
-              return ret.catch(function() {
-                return engageVirtualFs(self);
+              return ret.then(function() {
+                tr('FS', 'native requestFullscreen() resolved');
+              }).catch(function(err) {
+                return engageVirtualFs(self, 'native-rejected: ' + (err && err.message || err));
               });
             }
             return Promise.resolve();
-          } catch (_) {
-            return engageVirtualFs(self);
+          } catch (err) {
+            return engageVirtualFs(self, 'native-threw: ' + (err && err.message || err));
           }
         }
 
@@ -1289,38 +1357,33 @@
           return Promise.resolve();
         }
 
-        function defineFsProp(prop, fallbackGetter) {
-          try {
-            var origDesc =
-              Object.getOwnPropertyDescriptor(Document.prototype, prop) ||
-              Object.getOwnPropertyDescriptor(document, prop);
-            if (origDesc && origDesc.configurable === false) return;
-            Object.defineProperty(document, prop, {
-              configurable: true,
-              get: function() {
-                if (prop === 'fullscreenEnabled' || prop === 'webkitFullscreenEnabled') {
-                  return true;
-                }
-                if (virtualFsEl) return virtualFsEl;
-                return origDesc && origDesc.get ? origDesc.get.call(document) : fallbackGetter();
-              }
-            });
-          } catch (_) {}
-        }
+        ['fullscreenElement', 'webkitFullscreenElement', 'mozFullScreenElement'].forEach(function(prop) {
+          defineDocProp(prop, function(origDesc) {
+            if (virtualFsEl) return virtualFsEl;
+            try {
+              return origDesc && origDesc.get ? origDesc.get.call(document) : null;
+            } catch (_) {
+              return null;
+            }
+          });
+        });
 
-        if (!nativeReqFs) {
-          defineFsProp('fullscreenElement', function() { return null; });
-          defineFsProp('webkitFullscreenElement', function() { return null; });
-          defineFsProp('mozFullScreenElement', function() { return null; });
-          defineFsProp('fullscreenEnabled', function() { return true; });
-          defineFsProp('webkitFullscreenEnabled', function() { return true; });
-        }
+        ['fullscreenEnabled', 'webkitFullscreenEnabled'].forEach(function(prop) {
+          defineDocProp(prop, function(origDesc) {
+            try {
+              var val = origDesc && origDesc.get ? origDesc.get.call(document) : false;
+              return val || true;
+            } catch (_) {
+              return true;
+            }
+          });
+        });
 
         ['requestFullscreen', 'webkitRequestFullscreen', 'mozRequestFullScreen', 'msRequestFullscreen'].forEach(function(fn) {
-          try { Element.prototype[fn] = patchedReqFs; } catch (_) {}
+          patchProtoFn(Element.prototype, fn, patchedReqFs);
         });
         ['exitFullscreen', 'webkitExitFullscreen', 'mozCancelFullScreen', 'msExitFullscreen'].forEach(function(fn) {
-          try { Document.prototype[fn] = patchedExitFs; } catch (_) {}
+          patchProtoFn(Document.prototype, fn, patchedExitFs);
         });
 
         window.__IOS_COMPAT_REBUILD__ = function() {
@@ -1332,6 +1395,31 @@
       // 5.5 手機版虛擬 Pointer Lock ＋ 觸控滑動轉視角引擎
       // ==========================================
       function pointerLockPolyfill() {
+        function tr(tag, msg) {
+          if (typeof window.__VK_TRACE__ === 'function') {
+            try { window.__VK_TRACE__(tag, msg); } catch (_) {}
+          }
+        }
+
+        function patchProtoFn(proto, fn, impl) {
+          if (!proto) return false;
+          try {
+            Object.defineProperty(proto, fn, {
+              configurable: true,
+              writable: true,
+              value: impl
+            });
+            return true;
+          } catch (_) {
+            try {
+              proto[fn] = impl;
+              return true;
+            } catch (__) {
+              return false;
+            }
+          }
+        }
+
         var isTouchDevice =
           /iP(hone|ad|od)|Android|Mobile/i.test(navigator.userAgent) ||
           (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ||
@@ -1394,23 +1482,31 @@
               document.dispatchEvent(new Event(type, { bubbles: true }));
             } catch (_) {}
           });
+          tr('VPL', 'pointerlockchange dispatched locked=' + !!getCurrentLockEl());
           notifyLockState();
         }
 
         function defineLockProp(prop) {
+          var origDesc =
+            Object.getOwnPropertyDescriptor(document, prop) ||
+            Object.getOwnPropertyDescriptor(Document.prototype, prop);
+          var getter = function() {
+            if (virtualLockedEl) return virtualLockedEl;
+            try {
+              return origDesc && origDesc.get ? origDesc.get.call(document) : null;
+            } catch (_) {
+              return null;
+            }
+          };
           try {
-            var origDesc =
-              Object.getOwnPropertyDescriptor(Document.prototype, prop) ||
-              Object.getOwnPropertyDescriptor(document, prop);
-            if (origDesc && origDesc.configurable === false) return;
-            Object.defineProperty(document, prop, {
-              configurable: true,
-              get: function() {
-                if (virtualLockedEl) return virtualLockedEl;
-                return origDesc && origDesc.get ? origDesc.get.call(document) : null;
-              }
-            });
-          } catch (_) {}
+            Object.defineProperty(document, prop, { configurable: true, get: getter });
+          } catch (_) {
+            try {
+              Object.defineProperty(Document.prototype, prop, { configurable: true, get: getter });
+            } catch (__) {
+              tr('VPL', 'defineLockProp failed: ' + prop);
+            }
+          }
         }
 
         defineLockProp('pointerLockElement');
@@ -1422,6 +1518,7 @@
             el = document.querySelector('canvas') || document.body || document.documentElement;
           }
           if (virtualLockedEl === el) {
+            tr('VPL', 'already locked on <' + el.tagName + '>');
             notifyLockState();
             return Promise.resolve();
           }
@@ -1434,6 +1531,7 @@
             savedTouchAction = el.style.touchAction || '';
             el.style.touchAction = 'none';
           }
+          tr('VPL', 'engaged virtual lock on <' + el.tagName + (el.id ? '#' + el.id : '') + '>');
           return new Promise(function(resolve) {
             setTimeout(function() {
               if (virtualLockedEl === el) {
@@ -1453,12 +1551,14 @@
             prev.style.touchAction = savedTouchAction;
           }
           savedTouchAction = '';
+          tr('VPL', 'released virtual lock');
           dispatchLockChange();
         }
 
         function patchedRequestPointerLock() {
           var self = this;
           var args = arguments;
+          tr('VPL', 'requestPointerLock() on <' + (self && self.tagName) + (self && self.id ? '#' + self.id : '') + '> touch=' + isTouchDevice + ' native=' + !!nativeReq);
 
           if (!nativeReq || isTouchDevice) {
             return engageVirtualLock(self);
@@ -1470,18 +1570,21 @@
               return ret.then(function(res) {
                 notifyLockState();
                 return res;
-              }).catch(function() {
+              }).catch(function(err) {
+                tr('VPL', 'native requestPointerLock rejected: ' + (err && err.message || err));
                 return engageVirtualLock(self);
               });
             }
             setTimeout(notifyLockState, 60);
             return Promise.resolve();
-          } catch (_) {
+          } catch (err) {
+            tr('VPL', 'native requestPointerLock threw: ' + (err && err.message || err));
             return engageVirtualLock(self);
           }
         }
 
         function patchedExitPointerLock() {
+          tr('VPL', 'exitPointerLock()');
           if (virtualLockedEl) {
             releaseVirtualLock();
             return;
@@ -1492,11 +1595,11 @@
         }
 
         ['requestPointerLock', 'webkitRequestPointerLock', 'mozRequestPointerLock'].forEach(function(fn) {
-          try { Element.prototype[fn] = patchedRequestPointerLock; } catch (_) {}
+          patchProtoFn(Element.prototype, fn, patchedRequestPointerLock);
         });
 
         ['exitPointerLock', 'webkitExitPointerLock', 'mozExitPointerLock'].forEach(function(fn) {
-          try { Document.prototype[fn] = patchedExitPointerLock; } catch (_) {}
+          patchProtoFn(Document.prototype, fn, patchedExitPointerLock);
         });
 
         function createMouseEvent(type, opts) {
@@ -1710,7 +1813,39 @@
       }
 
       // ==========================================
-      // 6. 錯誤偵測引擎（即時工具列＋全螢幕重整自動複製）
+      // 5.8 點擊事件追蹤器（確認點擊是否有被目標按鈕收到）
+      // ==========================================
+      function tapTraceMonitor() {
+        function describeEl(el) {
+          if (!el || el.nodeType !== 1) return String(el);
+          var s = '<' + el.tagName.toLowerCase();
+          if (el.id) s += '#' + el.id;
+          if (typeof el.className === 'string' && el.className.trim()) {
+            s += '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.');
+          }
+          s += '>';
+          var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt) s += ' "' + txt.slice(0, 22) + '"';
+          return s;
+        }
+
+        function logEv(ev) {
+          if (typeof window.__VK_TRACE__ !== 'function') return;
+          var extra = ev.defaultPrevented ? ' [prevented]' : '';
+          window.__VK_TRACE__('Tap', ev.type + ' ' + describeEl(ev.target) + extra);
+        }
+
+        ['pointerdown', 'touchstart', 'touchend', 'click'].forEach(function(type) {
+          document.addEventListener(type, logEv, { capture: true, passive: true });
+        });
+
+        window.__TAP_TRACE_REBUILD__ = function() {
+          return '(' + tapTraceMonitor.toString() + ')();';
+        };
+      }
+
+      // ==========================================
+      // 6. 錯誤偵測與操作追蹤引擎（即時日誌＋全螢幕重整自動複製）
       // ==========================================
       function errorMonitorGuard(CFG) {
         var STORAGE_KEY = CFG.storageKey;
@@ -1718,11 +1853,13 @@
         var BLOB_TO_PATH = CFG.blobToPath || {};
         var RECORD_TO_STORAGE = !!CFG.recordToStorage;
         var MAX_ENTRIES = 200;
+        var MAX_TRACES = 80;
         var topWin = window;
         try { if (window.top && window.top.document) topWin = window.top; } catch (_) {}
 
         var blobUrls = Object.keys(BLOB_TO_PATH);
         var entries = [];
+        var traces = [];
         var keyToIdx = Object.create(null);
         var flushTimer = null;
 
@@ -1760,6 +1897,9 @@
         }
 
         function loadExisting() {
+          if (Array.isArray(topWin.__VK_TRACES__) && topWin.__VK_TRACES__.length) {
+            traces = topWin.__VK_TRACES__;
+          }
           var loaded = null;
           if (Array.isArray(topWin.__VK_ERRORS__) && topWin.__VK_ERRORS__.length) {
             loaded = topWin.__VK_ERRORS__;
@@ -1784,8 +1924,9 @@
 
         function syncTopWin() {
           topWin.__VK_ERRORS__ = entries;
+          topWin.__VK_TRACES__ = traces;
           if (typeof topWin.__VK_ON_ERROR__ === 'function') {
-            try { topWin.__VK_ON_ERROR__(entries); } catch (_) {}
+            try { topWin.__VK_ON_ERROR__(entries, traces); } catch (_) {}
           }
         }
 
@@ -1819,6 +1960,16 @@
             String(d.getMinutes()).padStart(2, '0') + ':' +
             String(d.getSeconds()).padStart(2, '0')
           );
+        }
+
+        function pushTrace(tag, message) {
+          if (traces.length >= MAX_TRACES) traces.shift();
+          traces.push({
+            time: nowTime(),
+            tag: String(tag || 'Info'),
+            message: replaceBlobUrls(String(message || '')).slice(0, 600)
+          });
+          syncTopWin();
         }
 
         function pushError(type, message, detail) {
@@ -1882,6 +2033,8 @@
         }
 
         loadExisting();
+        window.__VK_TRACE__ = pushTrace;
+        pushTrace('Env', navigator.userAgent.slice(0, 90) + ' | ' + window.innerWidth + 'x' + window.innerHeight);
         syncTopWin();
 
         window.__FS_ERR_REBUILD__ = function() {
@@ -1920,6 +2073,18 @@
             }
             pushError('console.error', parts.join(' '), '');
             return origConsoleError.apply(console, arguments);
+          };
+        }
+
+        if (window.console && typeof console.warn === 'function') {
+          var origConsoleWarn = console.warn.bind(console);
+          console.warn = function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) {
+              parts.push(formatArg(arguments[i]));
+            }
+            pushTrace('warn', parts.join(' '));
+            return origConsoleWarn.apply(console, arguments);
           };
         }
 
@@ -2167,33 +2332,44 @@
         var errClose = document.getElementById('vk-err-close');
 
         var SENS_STEPS = [0.8, 1.2, 1.6, 2.2, 3.0];
-        var sensIdx = 2; // 預設 1.6x
+        var sensIdx = 2;
 
-        function formatErrorsList(list) {
-          if (!list || !list.length) return '目前沒有錯誤訊息';
-          return list.map(function(item, idx) {
-            var repeat = item.count > 1 ? ' (重複 ' + item.count + ' 次)' : '';
-            var line = '[' + (idx + 1) + '] ' + (item.time || '') + ' [' + (item.type || 'Error') + '] ' + (item.message || '') + repeat;
-            if (item.detail) line += '\n' + item.detail;
-            return line;
-          }).join('\n\n');
+        function formatDiagText(errs, trs) {
+          var sections = [];
+          if (errs && errs.length) {
+            sections.push('=== 錯誤訊息 ===\n' + errs.map(function(item, idx) {
+              var repeat = item.count > 1 ? ' (重複 ' + item.count + ' 次)' : '';
+              var line = '[' + (idx + 1) + '] ' + (item.time || '') + ' [' + (item.type || 'Error') + '] ' + (item.message || '') + repeat;
+              if (item.detail) line += '\n' + item.detail;
+              return line;
+            }).join('\n\n'));
+          } else {
+            sections.push('=== 錯誤訊息 ===\n（無）');
+          }
+          if (trs && trs.length) {
+            sections.push('=== 點擊／API 追蹤（最近 ' + trs.length + ' 筆） ===\n' + trs.map(function(t) {
+              return (t.time || '') + ' [' + (t.tag || 'Info') + '] ' + (t.message || '');
+            }).join('\n'));
+          } else {
+            sections.push('=== 點擊／API 追蹤 ===\n（無）');
+          }
+          return sections.join('\n\n');
         }
 
-        function refreshErrorUi(list) {
-          var arr = Array.isArray(list) ? list : (Array.isArray(window.__VK_ERRORS__) ? window.__VK_ERRORS__ : []);
-          if (!arr.length) {
-            btnErr.classList.add('vk-hidden');
-            if (!errModal.classList.contains('vk-hidden')) {
-              errText.textContent = '目前沒有錯誤訊息';
-            }
-            return;
+        function refreshErrorUi(errList, trList) {
+          var errs = Array.isArray(errList) ? errList : (Array.isArray(window.__VK_ERRORS__) ? window.__VK_ERRORS__ : []);
+          var trs = Array.isArray(trList) ? trList : (Array.isArray(window.__VK_TRACES__) ? window.__VK_TRACES__ : []);
+          if (!errs.length) {
+            btnErr.textContent = '日誌';
+            btnErr.classList.remove('vk-err');
+          } else {
+            var total = 0;
+            for (var i = 0; i < errs.length; i++) total += (errs[i].count || 1);
+            btnErr.textContent = '錯' + total;
+            btnErr.classList.add('vk-err');
           }
-          var total = 0;
-          for (var i = 0; i < arr.length; i++) total += (arr[i].count || 1);
-          btnErr.textContent = '錯' + total;
-          btnErr.classList.remove('vk-hidden');
           if (!errModal.classList.contains('vk-hidden')) {
-            errText.textContent = formatErrorsList(arr);
+            errText.textContent = formatDiagText(errs, trs);
           }
         }
 
@@ -2218,7 +2394,7 @@
         }
 
         btnErr.addEventListener('click', function() {
-          errText.textContent = formatErrorsList(window.__VK_ERRORS__ || []);
+          errText.textContent = formatDiagText(window.__VK_ERRORS__ || [], window.__VK_TRACES__ || []);
           errModal.classList.remove('vk-hidden');
         });
         errClose.addEventListener('click', function() {
@@ -2226,10 +2402,11 @@
         });
         errClear.addEventListener('click', function() {
           if (Array.isArray(window.__VK_ERRORS__)) window.__VK_ERRORS__.length = 0;
-          refreshErrorUi([]);
+          if (Array.isArray(window.__VK_TRACES__)) window.__VK_TRACES__.length = 0;
+          refreshErrorUi([], []);
         });
         errCopy.addEventListener('click', function() {
-          var txt = formatErrorsList(window.__VK_ERRORS__ || []);
+          var txt = formatDiagText(window.__VK_ERRORS__ || [], window.__VK_TRACES__ || []);
           if (navigator.clipboard && window.isSecureContext) {
             navigator.clipboard.writeText(txt).then(function() {
               errCopy.textContent = '已複製';
@@ -2298,7 +2475,7 @@
 
         // --- 鍵盤狀態（預設載入遊戲雙手配置） ---
         var currentMode = 'game';
-        var gamePadMode = 'wasd'; // 'wasd' 或 'arrows'
+        var gamePadMode = 'wasd';
         var collapsed = false;
         var fnActive = false;
         var capsActive = false;
@@ -2306,7 +2483,6 @@
         var touchMap = new Map();
         var mouseKey = null;
 
-        // 完整 PC 鍵盤（5 列，支援 Fn 切換 F1-F12 與功能鍵）
         var FULL_LAYOUT = [
           [
             { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1.15, sp: 1 },
@@ -2382,7 +2558,6 @@
           ]
         ];
 
-        // 遊戲模式頂部功能列
         var GAME_TOP_ROW = [
           { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1.22, sp: 1 },
           { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.85 },
@@ -3106,7 +3281,7 @@
 
     .vk-pill {
       height: 22px;
-      padding: 0 6px;
+      padding: 0 5px;
       border: 1px solid #353a46;
       border-radius: 5px;
       background: #242832;
@@ -3142,7 +3317,6 @@
       font-weight: 700;
     }
 
-    /* 即時錯誤訊息檢視彈窗 */
     #vk-err-modal {
       position: fixed;
       inset: 0;
@@ -3160,7 +3334,7 @@
 
     .vk-err-card {
       width: min(560px, 100%);
-      max-height: 78dvh;
+      max-height: 82dvh;
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -3182,14 +3356,14 @@
 
     #vk-err-text {
       flex: 1 1 auto;
-      min-height: 120px;
-      max-height: 55dvh;
+      min-height: 150px;
+      max-height: 62dvh;
       overflow: auto;
       padding: 10px;
       border-radius: 6px;
       background: #0d0f13;
       border: 1px solid #2a2f3a;
-      color: #fca5a5;
+      color: #e2e8f0;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       line-height: 1.45;
@@ -3412,7 +3586,7 @@
           <button id="vk-pad-toggle" class="vk-pill" type="button">WASD</button>
         </div>
         <div class="vk-bar-group">
-          <button id="vk-err-btn" class="vk-pill vk-err vk-hidden" type="button">錯0</button>
+          <button id="vk-err-btn" class="vk-pill" type="button">日誌</button>
           <button id="vk-sens" class="vk-pill" type="button">1.6x</button>
           <button id="vk-lock" class="vk-pill" type="button">鎖視角</button>
           <button id="vk-toggle" class="vk-pill" type="button">收合</button>
@@ -3424,14 +3598,14 @@
   <div id="vk-err-modal" class="vk-hidden" role="dialog" aria-modal="true">
     <div class="vk-err-card">
       <div class="vk-err-head">
-        <span>執行錯誤訊息</span>
+        <span>錯誤與點擊追蹤日誌</span>
         <div class="vk-bar-group">
           <button id="vk-err-copy" class="vk-pill active" type="button">複製全部</button>
           <button id="vk-err-clear" class="vk-pill" type="button">清除</button>
           <button id="vk-err-close" class="vk-pill" type="button">關閉</button>
         </div>
       </div>
-      <pre id="vk-err-text">目前沒有錯誤訊息</pre>
+      <pre id="vk-err-text">（尚無紀錄）</pre>
     </div>
   </div>
   ${bootScriptTag}
@@ -3625,7 +3799,8 @@
         const injectedScripts =
           `(${errorMonitorGuard.toString()})(${errCfg});\n` +
           `(${iosCompatPolyfill.toString()})();\n` +
-          `(${pointerLockPolyfill.toString()})();`;
+          `(${pointerLockPolyfill.toString()})();\n` +
+          `(${tapTraceMonitor.toString()})();`;
 
         const targetPageHtml = injectScriptIntoHtml(newHtml, injectedScripts);
         const workspaceHtml = buildWorkspaceDocument(targetPageHtml, shouldGuardFs);
