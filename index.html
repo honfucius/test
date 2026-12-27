@@ -1106,7 +1106,7 @@
       }
 
       // ==========================================
-      // 5.2 iOS Safari API 相容層（已修正無條件覆寫 fullscreenElement）
+      // 5.2 iOS Safari API 相容層
       // ==========================================
       function iosCompatPolyfill() {
         function tr(tag, msg) {
@@ -1291,7 +1291,7 @@
           }
         } catch (_) {}
 
-        // 4. 虛擬 Fullscreen API（修正：無條件覆寫 fullscreenElement，避免 webkitRequestFullscreen 存在時漏覆寫）
+        // 4. 虛擬 Fullscreen API
         var virtualFsEl = null;
         var nativeReqFs =
           Element.prototype.requestFullscreen ||
@@ -1392,7 +1392,7 @@
       }
 
       // ==========================================
-      // 5.5 手機版虛擬 Pointer Lock ＋ 觸控滑動轉視角引擎
+      // 5.5 手機版虛擬 Pointer Lock（含 onpointerlockchange 與目標補派發）
       // ==========================================
       function pointerLockPolyfill() {
         function tr(tag, msg) {
@@ -1454,6 +1454,123 @@
         var lockEngagedAt = 0;
         var lockListeners = [];
 
+        // 追蹤 pointerlockchange / pointerlockerror 監聽器
+        var PLC_EVENTS = {
+          pointerlockchange: 1,
+          webkitpointerlockchange: 1,
+          mozpointerlockchange: 1
+        };
+        var PLE_EVENTS = {
+          pointerlockerror: 1,
+          webkitpointerlockerror: 1,
+          mozpointerlockerror: 1
+        };
+        var plcRecords = [];
+        var onHandlers = Object.create(null);
+
+        function describeTarget(t) {
+          if (t === document) return 'document';
+          if (t === window) return 'window';
+          if (t && t.nodeType === 1) {
+            return '<' + t.tagName.toLowerCase() + (t.id ? '#' + t.id : '') + '>';
+          }
+          return String(t);
+        }
+
+        function describeOverlay() {
+          var ov = document.getElementById('overlay') || document.querySelector('.overlay-screen');
+          if (!ov) return 'ov=none';
+          var info = '';
+          try {
+            var st = window.getComputedStyle(ov);
+            info = st.display + '/' + st.visibility + '/op=' + st.opacity;
+          } catch (_) {
+            info = ov.style.display || '';
+          }
+          return 'ov(' + info + ',cls="' + String(ov.className || '').slice(0, 32) + '")';
+        }
+
+        var origAddEv = EventTarget.prototype.addEventListener;
+        var origRemEv = EventTarget.prototype.removeEventListener;
+        if (origAddEv) {
+          EventTarget.prototype.addEventListener = function(type, listener, options) {
+            if (typeof type === 'string' && (PLC_EVENTS[type] || PLE_EVENTS[type]) && listener) {
+              var cap = !!(options && (options === true || options.capture));
+              var dup = false;
+              for (var i = 0; i < plcRecords.length; i++) {
+                var r = plcRecords[i];
+                if (r.target === this && r.type === type && r.listener === listener && r.capture === cap) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (!dup) {
+                plcRecords.push({ target: this, type: type, listener: listener, capture: cap });
+                tr('VPL', 'addEventListener(' + type + ') on ' + describeTarget(this));
+              }
+            }
+            return origAddEv.apply(this, arguments);
+          };
+        }
+        if (origRemEv) {
+          EventTarget.prototype.removeEventListener = function(type, listener, options) {
+            if (typeof type === 'string' && (PLC_EVENTS[type] || PLE_EVENTS[type]) && listener) {
+              var cap = !!(options && (options === true || options.capture));
+              for (var i = plcRecords.length - 1; i >= 0; i--) {
+                var r = plcRecords[i];
+                if (r.target === this && r.type === type && r.listener === listener && r.capture === cap) {
+                  plcRecords.splice(i, 1);
+                }
+              }
+            }
+            return origRemEv.apply(this, arguments);
+          };
+        }
+
+        // 補齊 iOS Safari 缺少的 document/window.onpointerlockchange 等屬性
+        function defineOnHandler(host, hostLabel, prop) {
+          var key = hostLabel + ':' + prop;
+          var origDesc =
+            Object.getOwnPropertyDescriptor(host, prop) ||
+            (host === document ? Object.getOwnPropertyDescriptor(Document.prototype, prop) : null);
+          if (origDesc && origDesc.configurable === false) {
+            tr('VPL', hostLabel + '.' + prop + ' non-configurable');
+            return;
+          }
+          try {
+            Object.defineProperty(host, prop, {
+              configurable: true,
+              enumerable: true,
+              get: function() {
+                return onHandlers[key] || null;
+              },
+              set: function(fn) {
+                onHandlers[key] = typeof fn === 'function' ? fn : null;
+                if (typeof fn === 'function') {
+                  tr('VPL', 'assigned ' + hostLabel + '.' + prop);
+                }
+                if (origDesc && origDesc.set) {
+                  try { origDesc.set.call(host, null); } catch (_) {}
+                }
+              }
+            });
+          } catch (err) {
+            tr('VPL', 'defineOnHandler failed ' + key + ': ' + (err && err.message || err));
+          }
+        }
+
+        [
+          'onpointerlockchange',
+          'onwebkitpointerlockchange',
+          'onmozpointerlockchange',
+          'onpointerlockerror',
+          'onwebkitpointerlockerror',
+          'onmozpointerlockerror'
+        ].forEach(function(prop) {
+          defineOnHandler(document, 'document', prop);
+          defineOnHandler(window, 'window', prop);
+        });
+
         function getNativeLockEl() {
           if (nativeElDesc && nativeElDesc.get) {
             try { return nativeElDesc.get.call(document); } catch (_) {}
@@ -1476,16 +1593,6 @@
           }
         }
 
-        function dispatchLockChange() {
-          ['pointerlockchange', 'webkitpointerlockchange', 'mozpointerlockchange'].forEach(function(type) {
-            try {
-              document.dispatchEvent(new Event(type, { bubbles: true }));
-            } catch (_) {}
-          });
-          tr('VPL', 'pointerlockchange dispatched locked=' + !!getCurrentLockEl());
-          notifyLockState();
-        }
-
         function defineLockProp(prop) {
           var origDesc =
             Object.getOwnPropertyDescriptor(document, prop) ||
@@ -1500,38 +1607,115 @@
           };
           try {
             Object.defineProperty(document, prop, { configurable: true, get: getter });
-          } catch (_) {
+            return 'doc';
+          } catch (e1) {
             try {
               Object.defineProperty(Document.prototype, prop, { configurable: true, get: getter });
-            } catch (__) {
-              tr('VPL', 'defineLockProp failed: ' + prop);
+              return 'proto';
+            } catch (e2) {
+              tr('VPL', 'defineLockProp FAILED ' + prop + ': ' + (e2 && e2.message || e2));
+              return 'fail';
             }
           }
         }
 
-        defineLockProp('pointerLockElement');
-        defineLockProp('webkitPointerLockElement');
-        defineLockProp('mozPointerLockElement');
+        var p1 = defineLockProp('pointerLockElement');
+        var p2 = defineLockProp('webkitPointerLockElement');
+        var p3 = defineLockProp('mozPointerLockElement');
+
+        tr(
+          'VPL',
+          'init nativeReq=' + !!nativeReq +
+          ' touch=' + isTouchDevice +
+          ' props=' + p1 + '/' + p2 + '/' + p3 +
+          ' inDoc=' + ('pointerLockElement' in document) +
+          ' onPLC=' + ('onpointerlockchange' in document)
+        );
+
+        function dispatchLockChange() {
+          var cur = getCurrentLockEl();
+          var pleVal = null;
+          try { pleVal = document.pointerLockElement; } catch (_) {}
+          var pleMatch = cur ? (pleVal === cur) : !pleVal;
+          var beforeOv = describeOverlay();
+
+          var firedTypes = ['pointerlockchange', 'webkitpointerlockchange', 'mozpointerlockchange'];
+
+          // 1. 派發至 document（bubbles 至 window）
+          firedTypes.forEach(function(type) {
+            try {
+              document.dispatchEvent(new Event(type, { bubbles: true }));
+            } catch (_) {}
+          });
+
+          // 2. 補派發給直接掛在 canvas 或其他非 document/window 元素的監聽器
+          var extraTargets = [];
+          for (var i = 0; i < plcRecords.length; i++) {
+            var rec = plcRecords[i];
+            if (!PLC_EVENTS[rec.type]) continue;
+            if (rec.target !== document && rec.target !== window && extraTargets.indexOf(rec.target) === -1) {
+              extraTargets.push(rec.target);
+            }
+          }
+          for (var j = 0; j < extraTargets.length; j++) {
+            var tgt = extraTargets[j];
+            firedTypes.forEach(function(type) {
+              try {
+                tgt.dispatchEvent(new Event(type, { bubbles: false }));
+              } catch (_) {}
+            });
+          }
+
+          // 3. 直接呼叫 document / window 的 onpointerlockchange 屬性函式
+          var onKeys = ['onpointerlockchange', 'onwebkitpointerlockchange', 'onmozpointerlockchange'];
+          onKeys.forEach(function(prop) {
+            var evType = prop.slice(2);
+            var docFn = onHandlers['document:' + prop];
+            if (typeof docFn === 'function') {
+              try { docFn.call(document, new Event(evType, { bubbles: true })); } catch (err) {
+                tr('VPL', 'document.' + prop + ' threw: ' + (err && err.message || err));
+              }
+            }
+            var winFn = onHandlers['window:' + prop];
+            if (typeof winFn === 'function') {
+              try { winFn.call(window, new Event(evType, { bubbles: true })); } catch (err) {
+                tr('VPL', 'window.' + prop + ' threw: ' + (err && err.message || err));
+              }
+            }
+          });
+
+          var afterOv = describeOverlay();
+          var pleLabel = pleVal ? (pleVal.tagName + (pleVal.id ? '#' + pleVal.id : '')) : String(pleVal);
+          tr(
+            'VPL',
+            'dispatched locked=' + !!cur +
+            ' ple=' + pleLabel +
+            ' match=' + pleMatch +
+            ' lst=' + plcRecords.length +
+            ' | ' + beforeOv + ' -> ' + afterOv
+          );
+          notifyLockState();
+        }
 
         function engageVirtualLock(el) {
           if (!el || el.nodeType !== 1) {
             el = document.querySelector('canvas') || document.body || document.documentElement;
           }
-          if (virtualLockedEl === el) {
-            tr('VPL', 'already locked on <' + el.tagName + '>');
-            notifyLockState();
-            return Promise.resolve();
+          var isSame = (virtualLockedEl === el);
+          if (!isSame) {
+            if (virtualLockedEl && virtualLockedEl.style) {
+              virtualLockedEl.style.touchAction = savedTouchAction;
+            }
+            virtualLockedEl = el;
+            if (el && el.style) {
+              savedTouchAction = el.style.touchAction || '';
+              el.style.touchAction = 'none';
+            }
+            tr('VPL', 'engaged virtual lock on <' + el.tagName + (el.id ? '#' + el.id : '') + '>');
+          } else {
+            tr('VPL', 're-dispatch lock on <' + el.tagName + (el.id ? '#' + el.id : '') + '>');
           }
-          if (virtualLockedEl && virtualLockedEl.style) {
-            virtualLockedEl.style.touchAction = savedTouchAction;
-          }
-          virtualLockedEl = el;
           lockEngagedAt = Date.now();
-          if (el && el.style) {
-            savedTouchAction = el.style.touchAction || '';
-            el.style.touchAction = 'none';
-          }
-          tr('VPL', 'engaged virtual lock on <' + el.tagName + (el.id ? '#' + el.id : '') + '>');
           return new Promise(function(resolve) {
             setTimeout(function() {
               if (virtualLockedEl === el) {
@@ -1711,7 +1895,7 @@
           if (!virtualLockedEl) return;
           if (Date.now() - lockEngagedAt < 120) return;
           if (lookTouch) return;
-          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a')) {
+          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a, label, summary, [role="button"], .btn')) {
             return;
           }
           var t = e.changedTouches[0];
@@ -1813,7 +1997,7 @@
       }
 
       // ==========================================
-      // 5.8 點擊事件追蹤器（確認點擊是否有被目標按鈕收到）
+      // 5.8 點擊事件追蹤器
       // ==========================================
       function tapTraceMonitor() {
         function describeEl(el) {
@@ -1845,7 +2029,7 @@
       }
 
       // ==========================================
-      // 6. 錯誤偵測與操作追蹤引擎（即時日誌＋全螢幕重整自動複製）
+      // 6. 錯誤偵測與操作追蹤引擎（拆分系統日誌與點擊紀錄）
       // ==========================================
       function errorMonitorGuard(CFG) {
         var STORAGE_KEY = CFG.storageKey;
@@ -1853,13 +2037,15 @@
         var BLOB_TO_PATH = CFG.blobToPath || {};
         var RECORD_TO_STORAGE = !!CFG.recordToStorage;
         var MAX_ENTRIES = 200;
-        var MAX_TRACES = 80;
+        var MAX_SYS_TRACES = 60;
+        var MAX_TAP_TRACES = 40;
         var topWin = window;
         try { if (window.top && window.top.document) topWin = window.top; } catch (_) {}
 
         var blobUrls = Object.keys(BLOB_TO_PATH);
         var entries = [];
-        var traces = [];
+        var sysTraces = [];
+        var tapTraces = [];
         var keyToIdx = Object.create(null);
         var flushTimer = null;
 
@@ -1897,8 +2083,11 @@
         }
 
         function loadExisting() {
-          if (Array.isArray(topWin.__VK_TRACES__) && topWin.__VK_TRACES__.length) {
-            traces = topWin.__VK_TRACES__;
+          if (Array.isArray(topWin.__VK_SYS_TRACES__) && topWin.__VK_SYS_TRACES__.length) {
+            sysTraces = topWin.__VK_SYS_TRACES__;
+          }
+          if (Array.isArray(topWin.__VK_TAP_TRACES__) && topWin.__VK_TAP_TRACES__.length) {
+            tapTraces = topWin.__VK_TAP_TRACES__;
           }
           var loaded = null;
           if (Array.isArray(topWin.__VK_ERRORS__) && topWin.__VK_ERRORS__.length) {
@@ -1924,9 +2113,10 @@
 
         function syncTopWin() {
           topWin.__VK_ERRORS__ = entries;
-          topWin.__VK_TRACES__ = traces;
+          topWin.__VK_SYS_TRACES__ = sysTraces;
+          topWin.__VK_TAP_TRACES__ = tapTraces;
           if (typeof topWin.__VK_ON_ERROR__ === 'function') {
-            try { topWin.__VK_ON_ERROR__(entries, traces); } catch (_) {}
+            try { topWin.__VK_ON_ERROR__(entries, sysTraces, tapTraces); } catch (_) {}
           }
         }
 
@@ -1963,12 +2153,18 @@
         }
 
         function pushTrace(tag, message) {
-          if (traces.length >= MAX_TRACES) traces.shift();
-          traces.push({
+          var item = {
             time: nowTime(),
             tag: String(tag || 'Info'),
             message: replaceBlobUrls(String(message || '')).slice(0, 600)
-          });
+          };
+          if (item.tag === 'Tap') {
+            if (tapTraces.length >= MAX_TAP_TRACES) tapTraces.shift();
+            tapTraces.push(item);
+          } else {
+            if (sysTraces.length >= MAX_SYS_TRACES) sysTraces.shift();
+            sysTraces.push(item);
+          }
           syncTopWin();
         }
 
@@ -2334,7 +2530,7 @@
         var SENS_STEPS = [0.8, 1.2, 1.6, 2.2, 3.0];
         var sensIdx = 2;
 
-        function formatDiagText(errs, trs) {
+        function formatDiagText(errs, sysTrs, tapTrs) {
           var sections = [];
           if (errs && errs.length) {
             sections.push('=== 錯誤訊息 ===\n' + errs.map(function(item, idx) {
@@ -2346,19 +2542,27 @@
           } else {
             sections.push('=== 錯誤訊息 ===\n（無）');
           }
-          if (trs && trs.length) {
-            sections.push('=== 點擊／API 追蹤（最近 ' + trs.length + ' 筆） ===\n' + trs.map(function(t) {
+          if (sysTrs && sysTrs.length) {
+            sections.push('=== 系統／API／VPL 狀態（' + sysTrs.length + ' 筆） ===\n' + sysTrs.map(function(t) {
               return (t.time || '') + ' [' + (t.tag || 'Info') + '] ' + (t.message || '');
             }).join('\n'));
           } else {
-            sections.push('=== 點擊／API 追蹤 ===\n（無）');
+            sections.push('=== 系統／API／VPL 狀態 ===\n（無）');
+          }
+          if (tapTrs && tapTrs.length) {
+            sections.push('=== 最近點擊追蹤（' + tapTrs.length + ' 筆） ===\n' + tapTrs.map(function(t) {
+              return (t.time || '') + ' [' + (t.tag || 'Tap') + '] ' + (t.message || '');
+            }).join('\n'));
+          } else {
+            sections.push('=== 最近點擊追蹤 ===\n（無）');
           }
           return sections.join('\n\n');
         }
 
-        function refreshErrorUi(errList, trList) {
+        function refreshErrorUi(errList, sysList, tapList) {
           var errs = Array.isArray(errList) ? errList : (Array.isArray(window.__VK_ERRORS__) ? window.__VK_ERRORS__ : []);
-          var trs = Array.isArray(trList) ? trList : (Array.isArray(window.__VK_TRACES__) ? window.__VK_TRACES__ : []);
+          var sysTrs = Array.isArray(sysList) ? sysList : (Array.isArray(window.__VK_SYS_TRACES__) ? window.__VK_SYS_TRACES__ : []);
+          var tapTrs = Array.isArray(tapList) ? tapList : (Array.isArray(window.__VK_TAP_TRACES__) ? window.__VK_TAP_TRACES__ : []);
           if (!errs.length) {
             btnErr.textContent = '日誌';
             btnErr.classList.remove('vk-err');
@@ -2369,7 +2573,7 @@
             btnErr.classList.add('vk-err');
           }
           if (!errModal.classList.contains('vk-hidden')) {
-            errText.textContent = formatDiagText(errs, trs);
+            errText.textContent = formatDiagText(errs, sysTrs, tapTrs);
           }
         }
 
@@ -2394,7 +2598,11 @@
         }
 
         btnErr.addEventListener('click', function() {
-          errText.textContent = formatDiagText(window.__VK_ERRORS__ || [], window.__VK_TRACES__ || []);
+          errText.textContent = formatDiagText(
+            window.__VK_ERRORS__ || [],
+            window.__VK_SYS_TRACES__ || [],
+            window.__VK_TAP_TRACES__ || []
+          );
           errModal.classList.remove('vk-hidden');
         });
         errClose.addEventListener('click', function() {
@@ -2402,11 +2610,16 @@
         });
         errClear.addEventListener('click', function() {
           if (Array.isArray(window.__VK_ERRORS__)) window.__VK_ERRORS__.length = 0;
-          if (Array.isArray(window.__VK_TRACES__)) window.__VK_TRACES__.length = 0;
-          refreshErrorUi([], []);
+          if (Array.isArray(window.__VK_SYS_TRACES__)) window.__VK_SYS_TRACES__.length = 0;
+          if (Array.isArray(window.__VK_TAP_TRACES__)) window.__VK_TAP_TRACES__.length = 0;
+          refreshErrorUi([], [], []);
         });
         errCopy.addEventListener('click', function() {
-          var txt = formatDiagText(window.__VK_ERRORS__ || [], window.__VK_TRACES__ || []);
+          var txt = formatDiagText(
+            window.__VK_ERRORS__ || [],
+            window.__VK_SYS_TRACES__ || [],
+            window.__VK_TAP_TRACES__ || []
+          );
           if (navigator.clipboard && window.isSecureContext) {
             navigator.clipboard.writeText(txt).then(function() {
               errCopy.textContent = '已複製';
