@@ -1040,18 +1040,37 @@
               if (typeof input === 'string' || input instanceof URL) {
                 return origFetch(mapped, init);
               }
-              return origFetch(new Request(mapped, input), init);
+              // WebKit 安全複製 Request 屬性，避免 mode/cors 與 blob: 衝突
+              var reqInit = {};
+              if (init && typeof init === 'object') {
+                for (var k in init) {
+                  if (Object.prototype.hasOwnProperty.call(init, k)) reqInit[k] = init[k];
+                }
+              }
+              if (!reqInit.method) reqInit.method = input.method;
+              if (!reqInit.headers) reqInit.headers = input.headers;
+              if (!reqInit.credentials) reqInit.credentials = input.credentials;
+              if (!reqInit.cache) reqInit.cache = input.cache;
+              if (!reqInit.redirect) reqInit.redirect = input.redirect;
+              if (!reqInit.referrer) reqInit.referrer = input.referrer;
+              if (!reqInit.integrity) reqInit.integrity = input.integrity;
+              if (!reqInit.signal) reqInit.signal = input.signal;
+              if (reqInit.method !== 'GET' && reqInit.method !== 'HEAD' && reqInit.body === undefined && !input.bodyUsed) {
+                try { return origFetch(new Request(mapped, input), init); } catch (_) {}
+              }
+              return origFetch(mapped, reqInit);
             }
             return origFetch(input, init);
           };
         }
 
         var origOpen = XMLHttpRequest.prototype.open;
-        XMLHttpRequest.prototype.open = function(method, url) {
-          if (typeof url === 'string' || url instanceof URL) {
-            arguments[1] = mapAsset(url);
+        XMLHttpRequest.prototype.open = function() {
+          var args = Array.prototype.slice.call(arguments);
+          if (typeof args[1] === 'string' || args[1] instanceof URL) {
+            args[1] = mapAsset(args[1]);
           }
-          return origOpen.apply(this, arguments);
+          return origOpen.apply(this, args);
         };
 
         document.addEventListener('click', function(e) {
@@ -1068,21 +1087,245 @@
             if (typeof window.__FS_ERR_REBUILD__ === 'function') {
               errTag = '<script>' + window.__FS_ERR_REBUILD__() + '<' + '/script>';
             }
+            var iosTag = '';
+            if (typeof window.__IOS_COMPAT_REBUILD__ === 'function') {
+              iosTag = '<script>' + window.__IOS_COMPAT_REBUILD__() + '<' + '/script>';
+            }
             var vplTag = '';
             if (typeof window.__VPL_REBUILD__ === 'function') {
               vplTag = '<script>' + window.__VPL_REBUILD__() + '<' + '/script>';
             }
             var nextHtml = VFS.htmls[r.path];
             if (/<head[^>]*>/i.test(nextHtml)) {
-              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + vplTag + bootTag; });
+              nextHtml = nextHtml.replace(/<head[^>]*>/i, function(m) { return m + errTag + iosTag + vplTag + bootTag; });
             } else {
-              nextHtml = errTag + vplTag + bootTag + nextHtml;
+              nextHtml = errTag + iosTag + vplTag + bootTag + nextHtml;
             }
             document.open();
             document.write(nextHtml);
             document.close();
           }
         }, true);
+      }
+
+      // ==========================================
+      // 5.2 iOS Safari API 相容層（補齊 Android 有但 iPhone 沒有的 API）
+      // ==========================================
+      function iosCompatPolyfill() {
+        // 1. AudioContext / webkitAudioContext 相容＋resume 防卡死
+        if (!window.AudioContext && window.webkitAudioContext) {
+          window.AudioContext = window.webkitAudioContext;
+        }
+        try {
+          var AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx && AudioCtx.prototype && typeof AudioCtx.prototype.resume === 'function') {
+            var origResume = AudioCtx.prototype.resume;
+            AudioCtx.prototype.resume = function() {
+              try {
+                var p = origResume.call(this);
+                if (p && typeof p.then === 'function') {
+                  return new Promise(function(resolve) {
+                    var settled = false;
+                    var timer = setTimeout(function() {
+                      if (!settled) { settled = true; resolve(); }
+                    }, 300);
+                    p.then(function() {
+                      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
+                    }, function() {
+                      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
+                    });
+                  });
+                }
+                return Promise.resolve();
+              } catch (_) {
+                return Promise.resolve();
+              }
+            };
+          }
+        } catch (_) {}
+
+        // 2. navigator.vibrate / navigator.keyboard.lock 相容
+        if (window.navigator) {
+          if (typeof navigator.vibrate !== 'function') {
+            try {
+              Object.defineProperty(navigator, 'vibrate', {
+                configurable: true,
+                value: function() { return false; }
+              });
+            } catch (_) {
+              try { navigator.vibrate = function() { return false; }; } catch (__) {}
+            }
+          }
+          if (!navigator.keyboard) {
+            try {
+              Object.defineProperty(navigator, 'keyboard', {
+                configurable: true,
+                value: {
+                  lock: function() { return Promise.resolve(); },
+                  unlock: function() {}
+                }
+              });
+            } catch (_) {}
+          } else if (typeof navigator.keyboard.lock === 'function') {
+            try {
+              var origKbLock = navigator.keyboard.lock.bind(navigator.keyboard);
+              navigator.keyboard.lock = function() {
+                try {
+                  var ret = origKbLock.apply(navigator.keyboard, arguments);
+                  return (ret && typeof ret.catch === 'function') ? ret.catch(function() {}) : Promise.resolve();
+                } catch (_) {
+                  return Promise.resolve();
+                }
+              };
+            } catch (_) {}
+          }
+        }
+
+        // 3. screen.orientation.lock / unlock 相容（iPhone Safari 常拒絕或未實作）
+        try {
+          if (window.ScreenOrientation && ScreenOrientation.prototype && typeof ScreenOrientation.prototype.lock === 'function') {
+            var origProtoLock = ScreenOrientation.prototype.lock;
+            ScreenOrientation.prototype.lock = function() {
+              try {
+                var ret = origProtoLock.apply(this, arguments);
+                return (ret && typeof ret.catch === 'function') ? ret.catch(function() {}) : Promise.resolve();
+              } catch (_) {
+                return Promise.resolve();
+              }
+            };
+          }
+          if (window.screen && screen.orientation) {
+            if (typeof screen.orientation.lock !== 'function') {
+              try {
+                Object.defineProperty(screen.orientation, 'lock', {
+                  configurable: true,
+                  value: function() { return Promise.resolve(); }
+                });
+              } catch (_) {}
+            }
+            if (typeof screen.orientation.unlock !== 'function') {
+              try {
+                Object.defineProperty(screen.orientation, 'unlock', {
+                  configurable: true,
+                  value: function() {}
+                });
+              } catch (_) {}
+            }
+          } else if (window.screen) {
+            try {
+              Object.defineProperty(screen, 'orientation', {
+                configurable: true,
+                value: {
+                  type: window.innerWidth >= window.innerHeight ? 'landscape-primary' : 'portrait-primary',
+                  angle: typeof window.orientation === 'number' ? window.orientation : 0,
+                  lock: function() { return Promise.resolve(); },
+                  unlock: function() {},
+                  addEventListener: function() {},
+                  removeEventListener: function() {}
+                }
+              });
+            } catch (_) {}
+          }
+        } catch (_) {}
+
+        // 4. 虛擬 Fullscreen API 相容（iPhone Safari 完全不支援 Element.requestFullscreen）
+        var virtualFsEl = null;
+        var nativeReqFs =
+          Element.prototype.requestFullscreen ||
+          Element.prototype.webkitRequestFullscreen ||
+          Element.prototype.mozRequestFullScreen ||
+          Element.prototype.msRequestFullscreen ||
+          null;
+        var nativeExitFs =
+          Document.prototype.exitFullscreen ||
+          Document.prototype.webkitExitFullscreen ||
+          Document.prototype.mozCancelFullScreen ||
+          Document.prototype.msExitFullscreen ||
+          null;
+
+        function dispatchFsChange() {
+          ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange'].forEach(function(type) {
+            try { document.dispatchEvent(new Event(type, { bubbles: true })); } catch (_) {}
+          });
+        }
+
+        function engageVirtualFs(el) {
+          virtualFsEl = (el && el.nodeType === 1) ? el : (document.documentElement || document.body);
+          setTimeout(dispatchFsChange, 0);
+          return Promise.resolve();
+        }
+
+        function patchedReqFs() {
+          var self = this;
+          var args = arguments;
+          if (!nativeReqFs) {
+            return engageVirtualFs(self);
+          }
+          try {
+            var ret = nativeReqFs.apply(self, args);
+            if (ret && typeof ret.then === 'function') {
+              return ret.catch(function() {
+                return engageVirtualFs(self);
+              });
+            }
+            return Promise.resolve();
+          } catch (_) {
+            return engageVirtualFs(self);
+          }
+        }
+
+        function patchedExitFs() {
+          if (virtualFsEl) {
+            virtualFsEl = null;
+            dispatchFsChange();
+            return Promise.resolve();
+          }
+          if (nativeExitFs) {
+            try {
+              var ret = nativeExitFs.call(document);
+              if (ret && typeof ret.then === 'function') return ret.catch(function() {});
+            } catch (_) {}
+          }
+          return Promise.resolve();
+        }
+
+        function defineFsProp(prop, fallbackGetter) {
+          try {
+            var origDesc =
+              Object.getOwnPropertyDescriptor(Document.prototype, prop) ||
+              Object.getOwnPropertyDescriptor(document, prop);
+            if (origDesc && origDesc.configurable === false) return;
+            Object.defineProperty(document, prop, {
+              configurable: true,
+              get: function() {
+                if (prop === 'fullscreenEnabled' || prop === 'webkitFullscreenEnabled') {
+                  return true;
+                }
+                if (virtualFsEl) return virtualFsEl;
+                return origDesc && origDesc.get ? origDesc.get.call(document) : fallbackGetter();
+              }
+            });
+          } catch (_) {}
+        }
+
+        if (!nativeReqFs) {
+          defineFsProp('fullscreenElement', function() { return null; });
+          defineFsProp('webkitFullscreenElement', function() { return null; });
+          defineFsProp('mozFullScreenElement', function() { return null; });
+          defineFsProp('fullscreenEnabled', function() { return true; });
+          defineFsProp('webkitFullscreenEnabled', function() { return true; });
+        }
+
+        ['requestFullscreen', 'webkitRequestFullscreen', 'mozRequestFullScreen', 'msRequestFullscreen'].forEach(function(fn) {
+          try { Element.prototype[fn] = patchedReqFs; } catch (_) {}
+        });
+        ['exitFullscreen', 'webkitExitFullscreen', 'mozCancelFullScreen', 'msExitFullscreen'].forEach(function(fn) {
+          try { Document.prototype[fn] = patchedExitFs; } catch (_) {}
+        });
+
+        window.__IOS_COMPAT_REBUILD__ = function() {
+          return '(' + iosCompatPolyfill.toString() + ')();';
+        };
       }
 
       // ==========================================
@@ -1361,7 +1604,6 @@
           }
         }
 
-        // 虛擬鎖定期間：在畫面上滑動手指轉視角、輕點快射
         document.addEventListener('touchstart', function(e) {
           if (!virtualLockedEl) return;
           if (Date.now() - lockEngagedAt < 120) return;
@@ -1417,7 +1659,6 @@
             lookTouch = null;
             if (virtualLockedEl) {
               e.preventDefault();
-              // 短暫輕點且未滑動：模擬滑鼠左鍵點射
               if (e.type === 'touchend' && !info.moved && (Date.now() - info.startTime) < 230 && !(mouseButtonsMask & 1)) {
                 setMouseButton(0, true);
                 setTimeout(function() {
@@ -1432,7 +1673,6 @@
         document.addEventListener('touchend', endLookTouch, { capture: true, passive: false });
         document.addEventListener('touchcancel', endLookTouch, { capture: true, passive: false });
 
-        // 按下 Esc 鍵自動退出虛擬 Pointer Lock
         window.addEventListener('keydown', function(e) {
           if (virtualLockedEl && (e.key === 'Escape' || e.code === 'Escape')) {
             releaseVirtualLock();
@@ -1470,12 +1710,13 @@
       }
 
       // ==========================================
-      // 6. 全螢幕期間錯誤自動偵測與重整時複製
+      // 6. 錯誤偵測引擎（即時工具列＋全螢幕重整自動複製）
       // ==========================================
       function errorMonitorGuard(CFG) {
         var STORAGE_KEY = CFG.storageKey;
         var WNAME_PREFIX = CFG.wnamePrefix;
         var BLOB_TO_PATH = CFG.blobToPath || {};
+        var RECORD_TO_STORAGE = !!CFG.recordToStorage;
         var MAX_ENTRIES = 200;
         var topWin = window;
         try { if (window.top && window.top.document) topWin = window.top; } catch (_) {}
@@ -1510,23 +1751,42 @@
           return String(arg);
         }
 
-        function loadExisting() {
-          var raw = null;
-          try { raw = topWin.sessionStorage.getItem(STORAGE_KEY); } catch (_) {}
-          if (!raw && typeof topWin.name === 'string' && topWin.name.indexOf(WNAME_PREFIX) === 0) {
-            raw = topWin.name.slice(WNAME_PREFIX.length);
+        function indexEntries() {
+          keyToIdx = Object.create(null);
+          for (var i = 0; i < entries.length; i++) {
+            var e = entries[i];
+            keyToIdx[(e.type || '') + '|' + (e.message || '') + '|' + (e.detail || '')] = i;
           }
-          if (!raw) return;
-          try {
-            var parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-              entries = parsed;
-              for (var i = 0; i < entries.length; i++) {
-                var e = entries[i];
-                keyToIdx[(e.type || '') + '|' + (e.message || '') + '|' + (e.detail || '')] = i;
-              }
+        }
+
+        function loadExisting() {
+          var loaded = null;
+          if (Array.isArray(topWin.__VK_ERRORS__) && topWin.__VK_ERRORS__.length) {
+            loaded = topWin.__VK_ERRORS__;
+          } else if (RECORD_TO_STORAGE) {
+            var raw = null;
+            try { raw = topWin.sessionStorage.getItem(STORAGE_KEY); } catch (_) {}
+            if (!raw && typeof topWin.name === 'string' && topWin.name.indexOf(WNAME_PREFIX) === 0) {
+              raw = topWin.name.slice(WNAME_PREFIX.length);
             }
-          } catch (_) {}
+            if (raw) {
+              try {
+                var parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) loaded = parsed;
+              } catch (_) {}
+            }
+          }
+          if (loaded) {
+            entries = loaded;
+            indexEntries();
+          }
+        }
+
+        function syncTopWin() {
+          topWin.__VK_ERRORS__ = entries;
+          if (typeof topWin.__VK_ON_ERROR__ === 'function') {
+            try { topWin.__VK_ON_ERROR__(entries); } catch (_) {}
+          }
         }
 
         function flushStorage() {
@@ -1534,7 +1794,8 @@
             clearTimeout(flushTimer);
             flushTimer = null;
           }
-          if (!entries.length) return;
+          syncTopWin();
+          if (!RECORD_TO_STORAGE || !entries.length) return;
           var serialized = JSON.stringify(entries);
           var saved = false;
           try {
@@ -1547,6 +1808,7 @@
         }
 
         function scheduleFlush() {
+          syncTopWin();
           if (!flushTimer) flushTimer = setTimeout(flushStorage, 250);
         }
 
@@ -1572,11 +1834,7 @@
 
           if (entries.length >= MAX_ENTRIES) {
             entries.shift();
-            keyToIdx = Object.create(null);
-            for (var i = 0; i < entries.length; i++) {
-              var it = entries[i];
-              keyToIdx[it.type + '|' + it.message + '|' + it.detail] = i;
-            }
+            indexEntries();
           }
 
           keyToIdx[key] = entries.length;
@@ -1600,6 +1858,7 @@
         }
 
         function attemptUnloadCopy() {
+          if (!RECORD_TO_STORAGE) return;
           flushStorage();
           if (!entries.length) return;
           var report = formatAll();
@@ -1623,6 +1882,7 @@
         }
 
         loadExisting();
+        syncTopWin();
 
         window.__FS_ERR_REBUILD__ = function() {
           flushStorage();
@@ -1663,13 +1923,15 @@
           };
         }
 
-        window.addEventListener('beforeunload', attemptUnloadCopy);
-        window.addEventListener('pagehide', attemptUnloadCopy);
-        if (topWin !== window) {
-          try {
-            topWin.addEventListener('beforeunload', attemptUnloadCopy);
-            topWin.addEventListener('pagehide', attemptUnloadCopy);
-          } catch (_) {}
+        if (RECORD_TO_STORAGE) {
+          window.addEventListener('beforeunload', attemptUnloadCopy);
+          window.addEventListener('pagehide', attemptUnloadCopy);
+          if (topWin !== window) {
+            try {
+              topWin.addEventListener('beforeunload', attemptUnloadCopy);
+              topWin.addEventListener('pagehide', attemptUnloadCopy);
+            } catch (_) {}
+          }
         }
       }
 
@@ -1883,7 +2145,7 @@
       }
 
       // ==========================================
-      // 8. 上方畫面＋下方模擬電腦鍵盤＆滑鼠控制引擎
+      // 8. 上方畫面＋下方人體工學遊戲鍵盤＆電腦全鍵盤引擎
       // ==========================================
       function splitKeyboardWorkspace(TARGET_HTML) {
         var frame = document.getElementById('vk-screen');
@@ -1892,12 +2154,97 @@
         var dragBar = document.getElementById('vk-drag');
         var btnFull = document.getElementById('vk-mode-full');
         var btnGame = document.getElementById('vk-mode-game');
+        var btnPadToggle = document.getElementById('vk-pad-toggle');
+        var btnErr = document.getElementById('vk-err-btn');
         var btnSens = document.getElementById('vk-sens');
         var btnLock = document.getElementById('vk-lock');
         var btnToggle = document.getElementById('vk-toggle');
 
+        var errModal = document.getElementById('vk-err-modal');
+        var errText = document.getElementById('vk-err-text');
+        var errCopy = document.getElementById('vk-err-copy');
+        var errClear = document.getElementById('vk-err-clear');
+        var errClose = document.getElementById('vk-err-close');
+
         var SENS_STEPS = [0.8, 1.2, 1.6, 2.2, 3.0];
         var sensIdx = 2; // 預設 1.6x
+
+        function formatErrorsList(list) {
+          if (!list || !list.length) return '目前沒有錯誤訊息';
+          return list.map(function(item, idx) {
+            var repeat = item.count > 1 ? ' (重複 ' + item.count + ' 次)' : '';
+            var line = '[' + (idx + 1) + '] ' + (item.time || '') + ' [' + (item.type || 'Error') + '] ' + (item.message || '') + repeat;
+            if (item.detail) line += '\n' + item.detail;
+            return line;
+          }).join('\n\n');
+        }
+
+        function refreshErrorUi(list) {
+          var arr = Array.isArray(list) ? list : (Array.isArray(window.__VK_ERRORS__) ? window.__VK_ERRORS__ : []);
+          if (!arr.length) {
+            btnErr.classList.add('vk-hidden');
+            if (!errModal.classList.contains('vk-hidden')) {
+              errText.textContent = '目前沒有錯誤訊息';
+            }
+            return;
+          }
+          var total = 0;
+          for (var i = 0; i < arr.length; i++) total += (arr[i].count || 1);
+          btnErr.textContent = '錯' + total;
+          btnErr.classList.remove('vk-hidden');
+          if (!errModal.classList.contains('vk-hidden')) {
+            errText.textContent = formatErrorsList(arr);
+          }
+        }
+
+        window.__VK_ON_ERROR__ = refreshErrorUi;
+
+        function copyTextFallback(text) {
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px;-webkit-user-select:text !important;user-select:text !important;';
+            document.body.appendChild(ta);
+            ta.focus({ preventScroll: true });
+            ta.select();
+            ta.setSelectionRange(0, text.length);
+            var ok = document.execCommand('copy');
+            ta.remove();
+            return !!ok;
+          } catch (_) {
+            return false;
+          }
+        }
+
+        btnErr.addEventListener('click', function() {
+          errText.textContent = formatErrorsList(window.__VK_ERRORS__ || []);
+          errModal.classList.remove('vk-hidden');
+        });
+        errClose.addEventListener('click', function() {
+          errModal.classList.add('vk-hidden');
+        });
+        errClear.addEventListener('click', function() {
+          if (Array.isArray(window.__VK_ERRORS__)) window.__VK_ERRORS__.length = 0;
+          refreshErrorUi([]);
+        });
+        errCopy.addEventListener('click', function() {
+          var txt = formatErrorsList(window.__VK_ERRORS__ || []);
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(txt).then(function() {
+              errCopy.textContent = '已複製';
+              setTimeout(function() { errCopy.textContent = '複製全部'; }, 1500);
+            }).catch(function() {
+              var ok = copyTextFallback(txt);
+              errCopy.textContent = ok ? '已複製' : '複製失敗';
+              setTimeout(function() { errCopy.textContent = '複製全部'; }, 1500);
+            });
+          } else {
+            var ok = copyTextFallback(txt);
+            errCopy.textContent = ok ? '已複製' : '複製失敗';
+            setTimeout(function() { errCopy.textContent = '複製全部'; }, 1500);
+          }
+        });
 
         function getVpl() {
           try {
@@ -1913,7 +2260,7 @@
           vpl.setSensitivity(SENS_STEPS[sensIdx]);
           vpl.onLockChange(function(locked) {
             btnLock.classList.toggle('locked', !!locked);
-            btnLock.textContent = locked ? '視角鎖定中' : '鎖定視角';
+            btnLock.textContent = locked ? '鎖定中' : '鎖視角';
           });
         }
 
@@ -1922,6 +2269,7 @@
         fdoc.write(TARGET_HTML);
         fdoc.close();
         bindVplBridge();
+        refreshErrorUi();
 
         function syncTitle() {
           try {
@@ -1930,6 +2278,7 @@
             }
           } catch (_) {}
           bindVplBridge();
+          refreshErrorUi();
         }
         frame.addEventListener('load', syncTitle);
         setTimeout(syncTitle, 180);
@@ -1937,7 +2286,7 @@
         btnSens.addEventListener('click', function() {
           sensIdx = (sensIdx + 1) % SENS_STEPS.length;
           var val = SENS_STEPS[sensIdx];
-          btnSens.textContent = '靈敏' + val + 'x';
+          btnSens.textContent = val + 'x';
           var vpl = getVpl();
           if (vpl) vpl.setSensitivity(val);
         });
@@ -1947,8 +2296,9 @@
           if (vpl) vpl.toggleLock();
         });
 
-        // --- 鍵盤狀態 ---
-        var currentMode = 'full';
+        // --- 鍵盤狀態（預設載入遊戲雙手配置） ---
+        var currentMode = 'game';
+        var gamePadMode = 'wasd'; // 'wasd' 或 'arrows'
         var collapsed = false;
         var fnActive = false;
         var capsActive = false;
@@ -2032,39 +2382,61 @@
           ]
         ];
 
-        // FPS／遊戲專用大鍵盤（WASD＋滑鼠左鍵射擊／右鍵開鏡／滾輪切槍＋武器數字鍵）
-        var GAME_LAYOUT = [
-          [
-            { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1, sp: 1 },
-            { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.9 },
-            { l: '2', k: '2', c: 'Digit2', kc: 50, w: 0.9 },
-            { l: '3', k: '3', c: 'Digit3', kc: 51, w: 0.9 },
-            { l: 'Q', k: 'q', c: 'KeyQ', kc: 81, alpha: 1, w: 1 },
-            { l: 'W', k: 'w', c: 'KeyW', kc: 87, alpha: 1, w: 1.25, accent: 1 },
-            { l: 'E', k: 'e', c: 'KeyE', kc: 69, alpha: 1, w: 1 },
-            { l: 'R', k: 'r', c: 'KeyR', kc: 82, alpha: 1, w: 1 },
-            { l: '切槍', c: '__WHEEL_DOWN__', wheelDelta: 120, w: 1.15, sp: 1 }
-          ],
-          [
-            { l: 'Shift', k: 'Shift', c: 'ShiftLeft', kc: 16, w: 1.1, sp: 1, mod: 'shift' },
-            { l: 'A', k: 'a', c: 'KeyA', kc: 65, alpha: 1, w: 1.15, accent: 1 },
-            { l: 'S', k: 's', c: 'KeyS', kc: 83, alpha: 1, w: 1.15, accent: 1 },
-            { l: 'D', k: 'd', c: 'KeyD', kc: 68, alpha: 1, w: 1.15, accent: 1 },
-            { l: 'F', k: 'f', c: 'KeyF', kc: 70, alpha: 1, w: 0.95 },
-            { l: 'G', k: 'g', c: 'KeyG', kc: 71, alpha: 1, w: 0.95 },
-            { l: '左鍵 射擊', c: '__MOUSE_LMB__', mouseBtn: 0, w: 1.85, fire: 1 },
-            { l: '右鍵 瞄準', c: '__MOUSE_RMB__', mouseBtn: 2, w: 1.5, aim: 1 }
-          ],
-          [
-            { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, w: 1.15, sp: 1, mod: 'ctrl' },
-            { l: 'B', k: 'b', c: 'KeyB', kc: 66, alpha: 1, w: 0.9 },
-            { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1.0, sp: 1 },
-            { l: 'Space', k: ' ', c: 'Space', kc: 32, w: 2.75, sp: 1 },
-            { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, w: 0.95, sp: 1 },
-            { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, w: 0.95, sp: 1 },
-            { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, w: 0.95, sp: 1 },
-            { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, w: 0.95, sp: 1 }
-          ]
+        // 遊戲模式頂部功能列
+        var GAME_TOP_ROW = [
+          { l: 'Esc', k: 'Escape', c: 'Escape', kc: 27, w: 1.22, sp: 1 },
+          { l: '1', k: '1', c: 'Digit1', kc: 49, w: 0.85 },
+          { l: '2', k: '2', c: 'Digit2', kc: 50, w: 0.85 },
+          { l: '3', k: '3', c: 'Digit3', kc: 51, w: 0.85 },
+          { l: '4', k: '4', c: 'Digit4', kc: 52, w: 0.85 },
+          { l: '5', k: '5', c: 'Digit5', kc: 53, w: 0.85 },
+          { l: 'Q', k: 'q', c: 'KeyQ', kc: 81, alpha: 1, w: 0.88, hint: '切' },
+          { l: 'E', k: 'e', c: 'KeyE', kc: 69, alpha: 1, w: 0.88, hint: '用' },
+          { l: 'G', k: 'g', c: 'KeyG', kc: 71, alpha: 1, w: 0.88, hint: '丟' },
+          { l: 'B', k: 'b', c: 'KeyB', kc: 66, alpha: 1, w: 0.88, hint: '買' },
+          { l: 'Tab', k: 'Tab', c: 'Tab', kc: 9, w: 1.18, sp: 1 }
+        ];
+
+        var KEY_W = { l: 'W', k: 'w', c: 'KeyW', kc: 87, alpha: 1, accent: 1, area: '1 / 3 / 3 / 4' };
+        var KEY_A = { l: 'A', k: 'a', c: 'KeyA', kc: 65, alpha: 1, accent: 1, area: '3 / 2 / 5 / 3' };
+        var KEY_S = { l: 'S', k: 's', c: 'KeyS', kc: 83, alpha: 1, accent: 1, area: '3 / 3 / 5 / 4' };
+        var KEY_D = { l: 'D', k: 'd', c: 'KeyD', kc: 68, alpha: 1, accent: 1, area: '3 / 4 / 5 / 5' };
+
+        var KEY_UP = { l: '↑', k: 'ArrowUp', c: 'ArrowUp', kc: 38, accent: 1, area: '1 / 3 / 3 / 4' };
+        var KEY_LEFT = { l: '←', k: 'ArrowLeft', c: 'ArrowLeft', kc: 37, accent: 1, area: '3 / 2 / 5 / 3' };
+        var KEY_DOWN = { l: '↓', k: 'ArrowDown', c: 'ArrowDown', kc: 40, accent: 1, area: '3 / 3 / 5 / 4' };
+        var KEY_RIGHT = { l: '→', k: 'ArrowRight', c: 'ArrowRight', kc: 39, accent: 1, area: '3 / 4 / 5 / 5' };
+
+        var GAME_LEFT_COMMON = [
+          { l: 'Shift', k: 'Shift', c: 'ShiftLeft', kc: 16, sp: 1, mod: 'shift', hint: '靜步', area: '1 / 1 / 4 / 2' },
+          { l: 'Ctrl', k: 'Control', c: 'ControlLeft', kc: 17, sp: 1, mod: 'ctrl', hint: '蹲下', area: '4 / 1 / 7 / 2' },
+          { l: 'Space', k: ' ', c: 'Space', kc: 32, sp: 1, hint: '跳躍', area: '5 / 2 / 7 / 5' }
+        ];
+
+        var GAME_LEFT_WASD = GAME_LEFT_COMMON.concat([
+          { l: '↖', c: '__DIAG_WA__', isMulti: true, multi: [KEY_W, KEY_A], diag: 1, area: '1 / 2 / 3 / 3' },
+          KEY_W,
+          { l: '↗', c: '__DIAG_WD__', isMulti: true, multi: [KEY_W, KEY_D], diag: 1, area: '1 / 4 / 3 / 5' },
+          KEY_A,
+          KEY_S,
+          KEY_D
+        ]);
+
+        var GAME_LEFT_ARROWS = GAME_LEFT_COMMON.concat([
+          { l: '↖', c: '__DIAG_UL__', isMulti: true, multi: [KEY_UP, KEY_LEFT], diag: 1, area: '1 / 2 / 3 / 3' },
+          KEY_UP,
+          { l: '↗', c: '__DIAG_UR__', isMulti: true, multi: [KEY_UP, KEY_RIGHT], diag: 1, area: '1 / 4 / 3 / 5' },
+          KEY_LEFT,
+          KEY_DOWN,
+          KEY_RIGHT
+        ]);
+
+        var GAME_RIGHT_ACTION = [
+          { l: 'R', k: 'r', c: 'KeyR', kc: 82, alpha: 1, hint: '換彈', area: '1 / 1 / 2 / 2' },
+          { l: '右鍵 瞄準', c: '__MOUSE_RMB__', mouseBtn: 2, aim: 1, hint: '開鏡 / 次要', area: '1 / 2 / 2 / 4' },
+          { l: 'F', k: 'f', c: 'KeyF', kc: 70, alpha: 1, hint: '檢視', area: '2 / 1 / 3 / 2' },
+          { l: '左鍵 射擊', c: '__MOUSE_LMB__', mouseBtn: 0, fire: 1, hint: '按住連發', area: '2 / 2 / 4 / 4' },
+          { l: '切槍', c: '__WHEEL_DOWN__', wheelDelta: 120, sp: 1, hint: '滾輪', area: '3 / 1 / 4 / 2' }
         ];
 
         function isShiftHeld() { return !!(heldCodes.ShiftLeft || heldCodes.ShiftRight); }
@@ -2073,16 +2445,17 @@
         function isMetaHeld() { return !!(heldCodes.MetaLeft || heldCodes.MetaRight); }
 
         function resolveKeyInfo(def) {
-          if (fnActive && def.fk) {
+          if (currentMode === 'full' && fnActive && def.fk) {
             return { key: def.fk, code: def.fc, keyCode: def.fkc, label: def.fl };
           }
           var shift = isShiftHeld();
           if (def.alpha) {
-            var upper = shift !== capsActive;
+            var upper = currentMode === 'game' ? shift : (shift !== capsActive);
             var ch = upper ? def.k.toUpperCase() : def.k.toLowerCase();
-            return { key: ch, code: def.c, keyCode: def.kc, label: upper ? def.l.toUpperCase() : def.l.toLowerCase() };
+            var label = currentMode === 'game' ? def.l : (upper ? def.l.toUpperCase() : def.l.toLowerCase());
+            return { key: ch, code: def.c, keyCode: def.kc, label: label };
           }
-          if (shift && def.sk) {
+          if (currentMode === 'full' && shift && def.sk) {
             return { key: def.sk, code: def.c, keyCode: def.kc, label: def.sl || def.sk };
           }
           return { key: def.k, code: def.c, keyCode: def.kc, label: def.l };
@@ -2102,14 +2475,14 @@
               btn.classList.toggle('toggled', capsActive);
               continue;
             }
-            if (typeof def.mouseBtn === 'number' || typeof def.wheelDelta === 'number') {
+            if (def.isMulti || typeof def.mouseBtn === 'number' || typeof def.wheelDelta === 'number') {
               continue;
             }
             var info = resolveKeyInfo(def);
             var mainEl = btn.querySelector('.vk-main');
             if (mainEl) mainEl.textContent = info.label;
             var subEl = btn.querySelector('.vk-sub');
-            if (subEl) subEl.textContent = fnActive ? '' : (def.fl || def.sl || '');
+            if (subEl) subEl.textContent = (currentMode === 'full' && fnActive) ? '' : (def.fl || def.sl || '');
           }
         }
 
@@ -2279,7 +2652,19 @@
             return;
           }
 
-          // 虛擬滑鼠滾輪（切槍）
+          if (def.isMulti && def.multi) {
+            if (heldCodes[def.c]) {
+              heldCodes[def.c].count++;
+              return;
+            }
+            heldCodes[def.c] = { count: 1, def: def, isMulti: true };
+            setKeyVisualPressed(def.c, true);
+            for (var m = 0; m < def.multi.length; m++) {
+              pressKey(def.multi[m]);
+            }
+            return;
+          }
+
           if (typeof def.wheelDelta === 'number') {
             setKeyVisualPressed(def.c, true);
             var vplW = getVpl();
@@ -2288,7 +2673,6 @@
             return;
           }
 
-          // 虛擬滑鼠按鍵（左鍵開火 / 右鍵開鏡）
           if (typeof def.mouseBtn === 'number') {
             if (heldCodes[def.c]) {
               heldCodes[def.c].count++;
@@ -2347,6 +2731,12 @@
           delete heldCodes[code];
           setKeyVisualPressed(def.c, false);
 
+          if (state.isMulti && def.multi) {
+            for (var m = 0; m < def.multi.length; m++) {
+              releaseKey(def.multi[m], false);
+            }
+            return;
+          }
           if (state.isWheel) return;
           if (state.isMouse) {
             var vplM = getVpl();
@@ -2362,54 +2752,103 @@
           var codes = Object.keys(heldCodes);
           for (var i = 0; i < codes.length; i++) {
             var st = heldCodes[codes[i]];
-            if (st) releaseKey(st.def, true);
+            if (st && st.isMulti) releaseKey(st.def, true);
+          }
+          codes = Object.keys(heldCodes);
+          for (var j = 0; j < codes.length; j++) {
+            var st2 = heldCodes[codes[j]];
+            if (st2) releaseKey(st2.def, true);
           }
           touchMap.clear();
           mouseKey = null;
+        }
+
+        function makeKeyButton(def, useGridArea) {
+          var btn = document.createElement('div');
+          var cls = 'vk-key';
+          if (def.sp) cls += ' vk-special';
+          if (def.accent) cls += ' vk-accent';
+          if (def.diag) cls += ' vk-diag';
+          if (def.fire) cls += ' vk-fire';
+          if (def.aim) cls += ' vk-aim';
+          if (def.hint) cls += ' vk-has-hint';
+          btn.className = cls;
+          if (useGridArea && def.area) {
+            btn.style.gridArea = def.area;
+          } else {
+            btn.style.flex = String(def.w || 1) + ' 1 0';
+          }
+          btn.setAttribute('data-code', def.c);
+          btn._vkDef = def;
+
+          if (currentMode === 'full' && (def.fl || def.sl)) {
+            var sub = document.createElement('span');
+            sub.className = 'vk-sub';
+            btn.appendChild(sub);
+          }
+          var main = document.createElement('span');
+          main.className = 'vk-main';
+          main.textContent = def.l;
+          btn.appendChild(main);
+
+          if (def.hint) {
+            var hint = document.createElement('span');
+            hint.className = 'vk-hint';
+            hint.textContent = def.hint;
+            btn.appendChild(hint);
+          }
+
+          return btn;
         }
 
         function renderKeyboard() {
           releaseAllKeys();
           kbBody.innerHTML = '';
           kbBody.className = 'vk-keys mode-' + currentMode;
-          var rows = currentMode === 'game' ? GAME_LAYOUT : FULL_LAYOUT;
+          btnPadToggle.classList.toggle('vk-hidden', currentMode !== 'game');
 
-          for (var r = 0; r < rows.length; r++) {
-            var rowEl = document.createElement('div');
-            rowEl.className = 'vk-row';
-            var keys = rows[r];
-
-            for (var k = 0; k < keys.length; k++) {
-              var def = keys[k];
-              var btn = document.createElement('div');
-              var cls = 'vk-key';
-              if (def.sp) cls += ' vk-special';
-              if (def.accent) cls += ' vk-accent';
-              if (def.fire) cls += ' vk-fire';
-              if (def.aim) cls += ' vk-aim';
-              btn.className = cls;
-              btn.style.flexGrow = String(def.w || 1);
-              btn.setAttribute('data-code', def.c);
-              btn._vkDef = def;
-
-              if (def.fl || def.sl) {
-                var sub = document.createElement('span');
-                sub.className = 'vk-sub';
-                btn.appendChild(sub);
-              }
-              var main = document.createElement('span');
-              main.className = 'vk-main';
-              main.textContent = def.l;
-              btn.appendChild(main);
-
-              rowEl.appendChild(btn);
+          if (currentMode === 'game') {
+            var topBar = document.createElement('div');
+            topBar.className = 'vk-game-top';
+            for (var i = 0; i < GAME_TOP_ROW.length; i++) {
+              topBar.appendChild(makeKeyButton(GAME_TOP_ROW[i], false));
             }
-            kbBody.appendChild(rowEl);
+
+            var mainWrap = document.createElement('div');
+            mainWrap.className = 'vk-game-main';
+
+            var leftCluster = document.createElement('div');
+            leftCluster.className = 'vk-cluster-move';
+            var leftDefs = gamePadMode === 'arrows' ? GAME_LEFT_ARROWS : GAME_LEFT_WASD;
+            for (var l = 0; l < leftDefs.length; l++) {
+              leftCluster.appendChild(makeKeyButton(leftDefs[l], true));
+            }
+
+            var rightCluster = document.createElement('div');
+            rightCluster.className = 'vk-cluster-action';
+            for (var r = 0; r < GAME_RIGHT_ACTION.length; r++) {
+              rightCluster.appendChild(makeKeyButton(GAME_RIGHT_ACTION[r], true));
+            }
+
+            mainWrap.appendChild(leftCluster);
+            mainWrap.appendChild(rightCluster);
+            kbBody.appendChild(topBar);
+            kbBody.appendChild(mainWrap);
+          } else {
+            for (var rowIdx = 0; rowIdx < FULL_LAYOUT.length; rowIdx++) {
+              var rowEl = document.createElement('div');
+              rowEl.className = 'vk-row';
+              var keys = FULL_LAYOUT[rowIdx];
+              for (var k = 0; k < keys.length; k++) {
+                rowEl.appendChild(makeKeyButton(keys[k], false));
+              }
+              kbBody.appendChild(rowEl);
+            }
           }
+
           updateKeyLabels();
         }
 
-        // --- 多點觸控（支援同時按住 W＋射擊，並用另一指在上方畫面轉視角） ---
         kbBody.addEventListener('touchstart', function(e) {
           e.preventDefault();
           for (var i = 0; i < e.changedTouches.length; i++) {
@@ -2431,11 +2870,13 @@
             var nextEl = hit && hit.closest ? hit.closest('.vk-key') : null;
 
             if (prev && prev.el !== nextEl) {
-              releaseKey(prev.def, false);
-              touchMap.delete(t.identifier);
               if (nextEl && nextEl._vkDef && !nextEl._vkDef.toggle) {
-                touchMap.set(t.identifier, { el: nextEl, def: nextEl._vkDef });
                 pressKey(nextEl._vkDef);
+                releaseKey(prev.def, false);
+                touchMap.set(t.identifier, { el: nextEl, def: nextEl._vkDef });
+              } else {
+                releaseKey(prev.def, false);
+                touchMap.delete(t.identifier);
               }
             } else if (!prev && nextEl && nextEl._vkDef && !nextEl._vkDef.toggle) {
               touchMap.set(t.identifier, { el: nextEl, def: nextEl._vkDef });
@@ -2481,7 +2922,6 @@
           if (document.hidden) releaseAllKeys();
         });
 
-        // --- 工具列切換模式與拖曳調整高度 ---
         btnFull.addEventListener('click', function() {
           currentMode = 'full';
           collapsed = false;
@@ -2499,6 +2939,12 @@
           btnGame.classList.add('active');
           btnFull.classList.remove('active');
           btnToggle.textContent = '收合';
+          renderKeyboard();
+        });
+
+        btnPadToggle.addEventListener('click', function() {
+          gamePadMode = gamePadMode === 'wasd' ? 'arrows' : 'wasd';
+          btnPadToggle.textContent = gamePadMode === 'wasd' ? 'WASD' : '方向鍵';
           renderKeyboard();
         });
 
@@ -2523,8 +2969,9 @@
         function moveDrag(clientY) {
           if (!dragging) return;
           var dy = dragStartY - clientY;
-          var maxH = Math.floor(window.innerHeight * 0.65);
-          var nextH = Math.max(150, Math.min(maxH, dragStartH + dy));
+          var minH = window.innerHeight <= 520 ? 130 : 175;
+          var maxH = Math.floor(window.innerHeight * 0.72);
+          var nextH = Math.max(minH, Math.min(maxH, dragStartH + dy));
           kbDock.style.height = nextH + 'px';
         }
         function endDrag() {
@@ -2620,9 +3067,9 @@
       display: flex;
       flex-direction: column;
       width: 100%;
-      height: clamp(210px, 34dvh, 300px);
-      background: #141518;
-      border-top: 1px solid #2b2e36;
+      height: clamp(236px, 37dvh, 320px);
+      background: #121417;
+      border-top: 1px solid #2b2f38;
       padding-bottom: env(safe-area-inset-bottom);
       user-select: none;
       -webkit-user-select: none;
@@ -2642,11 +3089,11 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 4px;
       height: 32px;
-      padding: 0 6px;
-      background: #1c1e24;
-      border-bottom: 1px solid #262930;
+      padding: 0 5px;
+      background: #1a1d24;
+      border-bottom: 1px solid #262a33;
       cursor: ns-resize;
       touch-action: none;
     }
@@ -2654,20 +3101,24 @@
     .vk-bar-group {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
     }
 
     .vk-pill {
       height: 22px;
-      padding: 0 7px;
-      border: 1px solid #353944;
+      padding: 0 6px;
+      border: 1px solid #353a46;
       border-radius: 5px;
-      background: #252830;
-      color: #c9ced8;
+      background: #242832;
+      color: #cbd0da;
       font-size: 11px;
       line-height: 20px;
       white-space: nowrap;
       cursor: pointer;
+    }
+
+    .vk-pill.vk-hidden {
+      display: none;
     }
 
     .vk-pill.active {
@@ -2684,13 +3135,78 @@
       font-weight: 600;
     }
 
+    .vk-pill.vk-err {
+      background: #991b1b;
+      border-color: #ef4444;
+      color: #ffffff;
+      font-weight: 700;
+    }
+
+    /* 即時錯誤訊息檢視彈窗 */
+    #vk-err-modal {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(0, 0, 0, 0.78);
+      z-index: 2147483000;
+    }
+
+    #vk-err-modal.vk-hidden {
+      display: none;
+    }
+
+    .vk-err-card {
+      width: min(560px, 100%);
+      max-height: 78dvh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 10px;
+      background: #181b21;
+      border: 1px solid #363c48;
+      color: #e5e7eb;
+    }
+
+    .vk-err-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    #vk-err-text {
+      flex: 1 1 auto;
+      min-height: 120px;
+      max-height: 55dvh;
+      overflow: auto;
+      padding: 10px;
+      border-radius: 6px;
+      background: #0d0f13;
+      border: 1px solid #2a2f3a;
+      color: #fca5a5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text !important;
+      -webkit-user-select: text !important;
+      -webkit-touch-callout: default !important;
+    }
+
     #vk-keys {
       flex: 1 1 auto;
       min-height: 0;
       display: flex;
       flex-direction: column;
       gap: 4px;
-      padding: 5px 4px 6px;
+      padding: 5px 5px 6px;
       touch-action: none;
     }
 
@@ -2701,17 +3217,58 @@
       gap: 3px;
     }
 
+    #vk-keys.mode-game {
+      gap: 6px;
+      padding: 5px 6px 6px;
+    }
+
+    .vk-game-top {
+      flex: 0 0 clamp(30px, 19%, 38px);
+      min-height: 0;
+      display: flex;
+      gap: 3px;
+    }
+
+    .vk-game-main {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      gap: 10px;
+    }
+
+    .vk-cluster-move {
+      flex: 1.04 1 0;
+      min-width: 0;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 0.92fr 1fr 1fr 1fr;
+      grid-template-rows: repeat(6, 1fr);
+      gap: 4px;
+    }
+
+    .vk-cluster-action {
+      flex: 0.96 1 0;
+      min-width: 0;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 0.92fr 1fr 1fr;
+      grid-template-rows: repeat(3, 1fr);
+      gap: 5px;
+    }
+
     .vk-key {
       position: relative;
-      flex: 1 1 0;
       min-width: 0;
+      min-height: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 2px;
       border-radius: 6px;
-      background: #2c2f38;
-      border: 1px solid #3b3f4c;
-      box-shadow: 0 2px 0 #0a0b0d;
+      background: #2b2f39;
+      border: 1px solid #3c4250;
+      box-shadow: 0 2px 0 #090a0c;
       color: #f3f5f8;
       font-size: clamp(11px, 2.9vw, 15px);
       font-weight: 500;
@@ -2721,24 +3278,37 @@
     }
 
     .vk-key.vk-special {
-      background: #21242c;
-      color: #d0d5df;
-      font-size: clamp(10px, 2.4vw, 13px);
+      background: #20242d;
+      border-color: #323846;
+      color: #d4d9e3;
+      font-size: clamp(10px, 2.5vw, 13px);
     }
 
     .vk-key.vk-accent {
-      background: #28354a;
-      border-color: #3e5578;
+      background: #26364f;
+      border-color: #426191;
       color: #ffffff;
-      font-weight: 600;
+      font-weight: 700;
+      font-size: clamp(14px, 3.8vw, 18px);
+      border-radius: 8px;
+    }
+
+    .vk-key.vk-diag {
+      background: #181b22;
+      border-color: #282d38;
+      color: rgba(255, 255, 255, 0.42);
+      font-size: clamp(11px, 2.8vw, 13px);
+      border-radius: 7px;
+      box-shadow: 0 1px 0 #090a0c;
     }
 
     .vk-key.vk-fire {
-      background: #7f1d1d;
-      border-color: #dc2626;
+      background: #8f1d1d;
+      border-color: #ef4444;
       color: #ffffff;
       font-weight: 700;
-      font-size: clamp(11px, 2.8vw, 14px);
+      font-size: clamp(13px, 3.6vw, 17px);
+      border-radius: 10px;
     }
 
     .vk-key.vk-aim {
@@ -2746,7 +3316,8 @@
       border-color: #3b82f6;
       color: #ffffff;
       font-weight: 600;
-      font-size: clamp(11px, 2.8vw, 14px);
+      font-size: clamp(12px, 3vw, 15px);
+      border-radius: 8px;
     }
 
     .vk-key.pressed {
@@ -2754,7 +3325,17 @@
       border-color: #93c5fd !important;
       color: #ffffff !important;
       transform: translateY(1px);
-      box-shadow: 0 0 0 #0a0b0d;
+      box-shadow: 0 0 0 #090a0c;
+    }
+
+    .vk-key.vk-fire.pressed {
+      background: #ef4444 !important;
+      border-color: #fecaca !important;
+    }
+
+    .vk-key.vk-aim.pressed {
+      background: #2563eb !important;
+      border-color: #bfdbfe !important;
     }
 
     .vk-key.toggled {
@@ -2766,7 +3347,26 @@
     .vk-main {
       pointer-events: none;
       white-space: nowrap;
+      line-height: 1.05;
+    }
+
+    .vk-hint {
+      pointer-events: none;
+      white-space: nowrap;
+      font-size: clamp(8px, 1.9vw, 10px);
+      color: rgba(255, 255, 255, 0.56);
       line-height: 1;
+    }
+
+    .vk-game-top .vk-key {
+      font-size: clamp(10px, 2.7vw, 13px);
+      gap: 1px;
+      border-radius: 5px;
+    }
+
+    .vk-game-top .vk-hint {
+      font-size: 8px;
+      color: rgba(255, 255, 255, 0.45);
     }
 
     .vk-sub {
@@ -2779,39 +3379,59 @@
       line-height: 1;
     }
 
-    #vk-keys.mode-game {
-      gap: 6px;
-      padding: 6px;
-    }
-
-    #vk-keys.mode-game .vk-row {
-      gap: 5px;
-    }
-
-    #vk-keys.mode-game .vk-key {
-      font-size: clamp(12px, 3.3vw, 16px);
-      border-radius: 8px;
+    @media (max-height: 520px) {
+      #vk-dock {
+        height: clamp(158px, 46dvh, 215px);
+      }
+      #vk-drag {
+        height: 28px;
+      }
+      #vk-keys.mode-game {
+        gap: 4px;
+        padding: 4px 6px;
+      }
+      .vk-game-top {
+        flex-basis: 28px;
+      }
+      .vk-game-main {
+        gap: 14px;
+      }
     }
   </style>
 </head>
 <body>
   <div id="vk-app">
     <div id="vk-screen-wrap">
-      <iframe id="vk-screen" title="Uploaded Page" allowfullscreen></iframe>
+      <iframe id="vk-screen" title="Uploaded Page" allow="autoplay; fullscreen; gamepad; pointer-lock" allowfullscreen></iframe>
     </div>
     <div id="vk-dock">
       <div id="vk-drag" title="上下拖曳可調整鍵盤高度">
         <div class="vk-bar-group">
-          <button id="vk-mode-full" class="vk-pill active" type="button">全鍵</button>
-          <button id="vk-mode-game" class="vk-pill" type="button">遊戲</button>
+          <button id="vk-mode-full" class="vk-pill" type="button">全鍵</button>
+          <button id="vk-mode-game" class="vk-pill active" type="button">遊戲</button>
+          <button id="vk-pad-toggle" class="vk-pill" type="button">WASD</button>
         </div>
         <div class="vk-bar-group">
-          <button id="vk-sens" class="vk-pill" type="button">靈敏1.6x</button>
-          <button id="vk-lock" class="vk-pill" type="button">鎖定視角</button>
+          <button id="vk-err-btn" class="vk-pill vk-err vk-hidden" type="button">錯0</button>
+          <button id="vk-sens" class="vk-pill" type="button">1.6x</button>
+          <button id="vk-lock" class="vk-pill" type="button">鎖視角</button>
           <button id="vk-toggle" class="vk-pill" type="button">收合</button>
         </div>
       </div>
       <div id="vk-keys"></div>
+    </div>
+  </div>
+  <div id="vk-err-modal" class="vk-hidden" role="dialog" aria-modal="true">
+    <div class="vk-err-card">
+      <div class="vk-err-head">
+        <span>執行錯誤訊息</span>
+        <div class="vk-bar-group">
+          <button id="vk-err-copy" class="vk-pill active" type="button">複製全部</button>
+          <button id="vk-err-clear" class="vk-pill" type="button">清除</button>
+          <button id="vk-err-close" class="vk-pill" type="button">關閉</button>
+        </div>
+      </div>
+      <pre id="vk-err-text">目前沒有錯誤訊息</pre>
     </div>
   </div>
   ${bootScriptTag}
@@ -2994,23 +3614,20 @@
         const shouldGuardFs = wantedFullscreen;
         detachLauncherListeners();
 
-        let targetPageHtml = newHtml;
-        let injectedScripts = `(${pointerLockPolyfill.toString()})();`;
+        if (shouldGuardFs) clearStoredErrors();
+        const errCfg = JSON.stringify({
+          storageKey: ERR_STORAGE_KEY,
+          wnamePrefix: ERR_WNAME_PREFIX,
+          blobToPath,
+          recordToStorage: shouldGuardFs
+        }).replace(/</g, '\\u003c');
 
-        if (shouldGuardFs) {
-          clearStoredErrors();
-          const errCfg = JSON.stringify({
-            storageKey: ERR_STORAGE_KEY,
-            wnamePrefix: ERR_WNAME_PREFIX,
-            blobToPath
-          }).replace(/</g, '\\u003c');
+        const injectedScripts =
+          `(${errorMonitorGuard.toString()})(${errCfg});\n` +
+          `(${iosCompatPolyfill.toString()})();\n` +
+          `(${pointerLockPolyfill.toString()})();`;
 
-          injectedScripts =
-            `(${errorMonitorGuard.toString()})(${errCfg});\n` +
-            injectedScripts;
-        }
-
-        targetPageHtml = injectScriptIntoHtml(targetPageHtml, injectedScripts);
+        const targetPageHtml = injectScriptIntoHtml(newHtml, injectedScripts);
         const workspaceHtml = buildWorkspaceDocument(targetPageHtml, shouldGuardFs);
 
         document.open();
